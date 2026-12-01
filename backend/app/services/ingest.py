@@ -1021,6 +1021,13 @@ async def ingest_pdf_batch(
         )
         existing = {row[0] for row in result.all()}
 
+    # Files named with their Bates number keep it (see filename_bates).
+    from app.services.filename_bates import apply_filename_bates, filename_bates_map, taken_bates
+
+    fb_map = filename_bates_map(items)
+    taken = await taken_bates(db, production_id,
+                              [fb_map[p] for p in storage_paths if p in fb_map])
+
     for global_index, item in slice_pairs:
         control_number = f"{prefix} {offset + global_index + 1:06d}"
         if item["storage_path"] in existing:
@@ -1042,6 +1049,7 @@ async def ingest_pdf_batch(
             if doc is None:
                 await _incr_skipped(db, job_id, f"pdf:{item['storage_path']}")
                 continue
+            apply_filename_bates([doc], control_number, fb_map.get(item["storage_path"]), taken)
             _stamp_source(doc, stamp)
             await _persist_document(db, job_id, doc)
         except Exception as e:
