@@ -874,6 +874,7 @@ async def ingest_native_batch(
         _source_stamp,
         _stamp_source,
     )
+    from app.services.filename_bates import apply_filename_bates, filename_bates_map, taken_bates
     from app.services.ingest_pdf import derive_bates_prefix
 
     job = await db.get(IngestJob, job_id)
@@ -907,6 +908,11 @@ async def ingest_native_batch(
         )
         existing = {row[0] for row in result.all()}
 
+    # Files named with their Bates number keep it (see filename_bates).
+    fb_map = filename_bates_map(items)
+    taken = await taken_bates(db, production_id,
+                              [fb_map[p] for p in storage_paths if p in fb_map])
+
     for global_index, item in slice_pairs:
         if is_large_container(item):
             # Surveyed and loaded by the chunked large-container path.
@@ -931,6 +937,7 @@ async def ingest_native_batch(
                 if not docs:
                     await _incr_skipped(db, job_id, skip_key)
                     continue
+                apply_filename_bates(docs, control_number, fb_map.get(item["storage_path"]), taken)
                 # Commit the whole family in one transaction: if it fails
                 # partway, nothing persists, so a retry re-expands the container
                 # cleanly instead of finding a lone parent and skipping it.
@@ -945,6 +952,7 @@ async def ingest_native_batch(
                 if not docs:
                     await _incr_skipped(db, job_id, skip_key)
                     continue
+                apply_filename_bates(docs, control_number, fb_map.get(item["storage_path"]), taken)
                 # Same all-or-nothing family commit as the email path: a
                 # retry re-explodes the container cleanly instead of finding
                 # a lone container row and skipping it.
@@ -959,6 +967,7 @@ async def ingest_native_batch(
                 if doc is None:
                     await _incr_skipped(db, job_id, skip_key)
                     continue
+                apply_filename_bates([doc], control_number, fb_map.get(item["storage_path"]), taken)
                 _stamp_source(doc, stamp)
                 await _persist_document(db, job_id, doc)
             await _mark_source_done(db, job_id, skip_key)
