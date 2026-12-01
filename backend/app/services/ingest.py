@@ -747,6 +747,14 @@ async def generate_missing_titles(
 # (per-document AI) until someone explicitly runs analysis.
 AI_HOLD_DOC_THRESHOLD = 5_000
 
+# Inline AI titling at finalize runs inside the finishing batch's request,
+# which Cloud Tasks / Cloud Run cut off at 1800 s. Titles run ~94/min, so an
+# unbounded pass over a few thousand untitled docs never finishes, and every
+# retry re-pays the calls (prod 2026-12-01). Cap the count and the time; the
+# rest keep the filename fallback and the job always completes.
+FINALIZE_AI_TITLE_LIMIT = 600
+FINALIZE_AI_TITLE_TIMEOUT_S = 900
+
 
 def should_hold(production, docs_added: int, had_large_container: bool) -> bool:
     """True when the ambient pipeline must not start on its own.
@@ -807,11 +815,14 @@ async def _finalize_job_if_done(
             from app.services.large_ingest_finalize import POST_AI_TITLE_LIMIT
 
             await generate_missing_titles(db, production_id, errors,
-                                          ai_limit=POST_AI_TITLE_LIMIT)
+                                          ai_limit=POST_AI_TITLE_LIMIT,
+                                          ai_timeout_s=FINALIZE_AI_TITLE_TIMEOUT_S)
             if held and production is not None:
                 production.ai_hold = True
         else:
-            await generate_missing_titles(db, production_id, errors)
+            await generate_missing_titles(db, production_id, errors,
+                                          ai_limit=FINALIZE_AI_TITLE_LIMIT,
+                                          ai_timeout_s=FINALIZE_AI_TITLE_TIMEOUT_S)
 
         job.status = "complete"
         job.errors = errors

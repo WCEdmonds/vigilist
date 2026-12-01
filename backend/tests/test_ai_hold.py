@@ -54,10 +54,11 @@ def _job(docs: int):
 
 
 def _patch_finalize(monkeypatch):
-    calls = {"enqueue": [], "title_limits": []}
+    calls = {"enqueue": [], "title_limits": [], "title_timeouts": []}
 
     async def fake_titles(db, production_id, errors, *, ai_limit=None, ai_timeout_s=None):
         calls["title_limits"].append(ai_limit)
+        calls["title_timeouts"].append(ai_timeout_s)
 
     async def fake_embed(db, production_id):
         pass
@@ -103,7 +104,20 @@ def test_small_normal_load_still_enqueues(monkeypatch):
     asyncio.run(ingest_service._finalize_job_if_done(FinalizeSession(prod), _job(3), 1, []))
     assert calls["enqueue"] == [1]
     assert prod.ai_hold is False
-    assert calls["title_limits"] == [None]
+    # Every finalize titles inside the request's 1800 s deadline: an unbounded
+    # pass over thousands of untitled docs would time out on every retry and
+    # strand the job in "processing" (prod incident 2026-12-01).
+    assert calls["title_limits"] == [ingest_service.FINALIZE_AI_TITLE_LIMIT]
+    assert calls["title_timeouts"] == [ingest_service.FINALIZE_AI_TITLE_TIMEOUT_S]
+
+
+def test_finalize_title_bounds_fit_the_dispatch_deadline():
+    from app.services.tasks import MAX_DISPATCH_DEADLINE_S
+
+    # ~94 titles/min observed in prod; the limit must fit well inside the
+    # timeout, and the timeout must leave room for the batch's own work.
+    assert ingest_service.FINALIZE_AI_TITLE_LIMIT / 94 * 60 < ingest_service.FINALIZE_AI_TITLE_TIMEOUT_S
+    assert ingest_service.FINALIZE_AI_TITLE_TIMEOUT_S <= MAX_DISPATCH_DEADLINE_S / 2
 
 
 # --- explicit run endpoints clear the hold --------------------------------------
