@@ -200,6 +200,7 @@ class DocumentSummary(BaseModel):
     has_native: bool
     file_type: str = "document"
     title: str | None = None
+    original_filename: str | None = None
     processing_status: str = "complete"
     tags: list[TagOut] = []
     note_count: int = 0

@@ -29,6 +29,7 @@ from app.dependencies import get_accessible_production_ids, get_user_role_for_pr
 from app.services.audit import log_action
 from app.services.produced_bates import resolve_produced_bates
 from app.services.families import parent_fields, parent_refs_for_ids
+from app.services.field_mapping import original_filename
 from app.services.search import date_order, mentions_entity, require_entity_in_scope
 from app.schemas import (
     BatesCandidateOut, BatesCandidatesOut, DocumentDetail, DocumentSummary,
@@ -289,6 +290,7 @@ async def list_documents(
                 has_native=d.native_path is not None,
                 file_type=get_file_type(d.native_path, d.page_count),
                 title=d.title,
+                original_filename=original_filename(d.metadata_),
                 processing_status=d.processing_status,
                 tags=[TagOut.model_validate(dt.tag) for dt in d.tags],
                 note_count=note_counts.get(d.id, 0),

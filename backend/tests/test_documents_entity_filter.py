@@ -74,3 +74,17 @@ def test_no_entity_filter_leaves_query_untouched(monkeypatch):
     db = FakeSession(responders=[("count(documents.id)", FakeResult(scalar=0))])
     _call(db, production_id=1)
     assert not any("entity_mentions" in s for s in db.executed)
+
+
+def test_list_carries_original_filename(monkeypatch):
+    from types import SimpleNamespace
+
+    _patch(monkeypatch)
+    doc = SimpleNamespace(
+        id=uuid.uuid4(), production_id=1, bates_begin="ACME000001", bates_end="ACME000002",
+        page_count=2, native_path=None, title="Q3 Widget Forecast", processing_status="complete",
+        tags=[], metadata_={"File Name": "acme_q3_forecast.xlsx"})
+    db = FakeSession(responders=[("count(documents.id)", FakeResult(scalar=1)),
+                                 ("LIMIT", FakeResult(items=[doc]))])
+    out = _call(db, production_id=1)
+    assert out.documents[0].original_filename == "acme_q3_forecast.xlsx"

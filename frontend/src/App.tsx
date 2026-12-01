@@ -1109,6 +1109,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                       </th>
                       <th>Bates Range</th>
                       <th>Title</th>
+                      <th>File Name</th>
                       <th style={{ width: 80 }}>Type</th>
                       <th>People/Orgs</th>
                       <th>Pages</th>
@@ -1151,6 +1152,10 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                             <AttachmentBadge parentId={d.parent_id} parentTitle={d.parent_title} parentBates={d.parent_bates}
                               parentIsEmail={d.parent_is_email} onOpenParent={setViewDocId} />
                           </div>
+                        </td>
+                        <td className="meta-cell" title={d.original_filename ?? undefined}
+                          style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {d.original_filename ?? '—'}
                         </td>
                         <td className="meta-cell">
                           <span className={`badge badge-${

@@ -51,6 +51,8 @@ export interface DocumentSummary {
   has_native: boolean;
   file_type: string;
   title: string | null;
+  /** The file name as uploaded / as named in the load file. */
+  original_filename?: string | null;
   processing_status: string;
   tags: Tag[];
   note_count: number;
