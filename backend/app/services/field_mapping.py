@@ -66,6 +66,26 @@ def match_aliases(headers: list[str]) -> dict[str, str]:
     return result
 
 
+_FILE_NAME_KEYS = {_norm(a) for a in ALIAS_DICT["file_name"]}
+
+
+def original_filename(metadata: dict | None) -> str | None:
+    """The document's original file name from its stored ingest metadata.
+
+    Native/PDF loads store "File Name"; Relativity loads keep the load file's
+    own header, so match any file-name alias. A path is reduced to its last
+    component.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    for key, value in metadata.items():
+        if isinstance(key, str) and _norm(key) in _FILE_NAME_KEYS and isinstance(value, str):
+            name = value.replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if name:
+                return name
+    return None
+
+
 logger = logging.getLogger(__name__)
 
 _AI_MODEL = "claude-opus-5"
