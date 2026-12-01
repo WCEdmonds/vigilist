@@ -37,7 +37,9 @@ def test_not_prefixes_operand():
 
 def test_apostrophes_stripped():
     # A quote in a lexeme used to break the tsquery string entirely.
-    assert build_tsquery("O'Brien") == "obrien"
+    # The index splits "O'Brien" into "o" + "brien" (Postgres' parser does),
+    # so the query must look for that pair, not the never-indexed "obrien".
+    assert build_tsquery("O'Brien") == "(o <-> brien)"
 
 
 def test_sql_injection_characters_removed():
@@ -77,3 +79,23 @@ def test_fuzz_no_quotes_or_backslashes():
         # No dangling binary operators at either end
         assert not out.startswith(("&", "|"))
         assert not out.endswith(("&", "|", "!"))
+
+
+def test_email_address_becomes_a_phrase_of_its_parts():
+    # The index stores addresses split at "@" and "." (see the
+    # documents_search_vector trigger), so a typed address or domain matches.
+    assert build_tsquery("john.smith@acme.com") == "(john <-> smith <-> acme <-> com)"
+    assert build_tsquery("acme.com") == "(acme <-> com)"
+    assert build_tsquery("from acme.com") == "from & (acme <-> com)"
+
+
+def test_split_token_keeps_trailing_wildcard():
+    assert build_tsquery("acme.co*") == "(acme <-> co:*)"
+
+
+def test_bates_number_is_one_lexeme():
+    assert build_tsquery("ACME001044") == "acme001044"
+
+
+def test_phrase_splits_addresses_too():
+    assert build_tsquery('"wrote to bob@acme.com"') == "(wrote <-> to <-> bob <-> acme <-> com)"

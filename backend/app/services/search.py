@@ -15,6 +15,9 @@ from app.models import Document, EntityMention, FolderDocument
 # tsquery operators, punctuation) is stripped so user input can never
 # change the query structure or escape the string.
 _LEXEME_STRIP_RE = re.compile(r"[^\w-]+", re.UNICODE)
+# Where one typed token becomes several indexed words: "@" and "." (the index
+# splits addresses and domains there) and apostrophes (Postgres' parser does).
+_TOKEN_SPLIT_RE = re.compile(r"[@.'’]+")
 
 
 def _sanitize_lexeme(word: str) -> str:
@@ -27,14 +30,15 @@ def _sanitize_lexeme(word: str) -> str:
     return cleaned
 
 
-def build_tsquery(user_query: str) -> str:
+def build_tsquery(user_query: str, default_op: str = "&") -> str:
     """Convert a user search query to a PostgreSQL tsquery string.
 
     Supports:
     - Quoted phrases: "contract termination" -> phrase (<->) matching
     - Boolean AND, OR, NOT
     - Wildcard *  -> :* prefix matching
-    - Bare words joined with &
+    - Bare words joined with ``default_op`` (& normally; | for the
+      keyword arm of hybrid search, where any word counts)
 
     All lexemes are sanitized and the output is assembled so it is always
     syntactically valid (no dangling operators), regardless of input.
@@ -54,7 +58,8 @@ def build_tsquery(user_query: str) -> str:
         upper = token.upper()
         if token == "__PHRASE__":
             if phrase_idx < len(phrases):
-                words = [_sanitize_lexeme(w) for w in phrases[phrase_idx].split()]
+                words = [_sanitize_lexeme(p) for w in phrases[phrase_idx].split()
+                         for p in _TOKEN_SPLIT_RE.split(w)]
                 words = [w for w in words if w]
                 phrase_idx += 1
                 if words:
@@ -67,9 +72,16 @@ def build_tsquery(user_query: str) -> str:
             items.append(("not", "!"))
         else:
             prefix = token.endswith("*")
-            word = _sanitize_lexeme(token[:-1] if prefix else token)
-            if word:
-                items.append(("operand", f"{word}:*" if prefix else word))
+            raw = token[:-1] if prefix else token
+            # The index splits addresses/domains at "@" and "." and names at
+            # apostrophes, so a token holding them becomes a phrase of parts.
+            parts = [w for w in (_sanitize_lexeme(p) for p in _TOKEN_SPLIT_RE.split(raw)) if w]
+            if prefix and parts:
+                parts[-1] = f"{parts[-1]}:*"
+            if len(parts) > 1:
+                items.append(("operand", "(" + " <-> ".join(parts) + ")"))
+            elif parts:
+                items.append(("operand", parts[0]))
 
     # Second pass: assemble a valid expression. Binary operators only ever
     # appear between operands (implicit AND when none was given); NOT only
@@ -80,7 +92,7 @@ def build_tsquery(user_query: str) -> str:
     for kind, txt in items:
         if kind == "operand":
             if out:
-                out.append(pending_op or "&")
+                out.append(pending_op or default_op)
             out.append(f"!{txt}" if pending_not else txt)
             pending_op = None
             pending_not = False
@@ -196,6 +208,7 @@ def build_search_conditions(
     tz: str | None = None,
     folder_id: int | None = None,
     entity_id: UUID | None = None,
+    match_any: bool = False,
 ) -> tuple[list, object | None, bool]:
     """WHERE clauses for a search. Shared by /api/search and bulk
     tag-by-query so both resolve exactly the same document set.
@@ -208,7 +221,7 @@ def build_search_conditions(
     Raises ValueError for an unknown timezone.
     """
     zone = resolve_tz(tz)
-    tsquery_str = build_tsquery(query) if query else ""
+    tsquery_str = build_tsquery(query, "|" if match_any else "&") if query else ""
     email = (email_address or "").strip()
     has_criteria = bool(tsquery_str or metadata_filters or file_type
                         or source_party or source_type or email
@@ -283,8 +296,12 @@ async def search_documents(
     tz: str | None = None,
     folder_id: int | None = None,
     entity_id: UUID | None = None,
+    match_any: bool = False,
 ) -> tuple[list[dict], int]:
-    """Execute a full-text search and return results with snippets."""
+    """Execute a full-text search and return results with snippets.
+
+    ``match_any`` joins bare words with OR (the keyword arm of hybrid search).
+    """
     conditions, tsquery, has_criteria = build_search_conditions(
         query,
         production_id=production_id,
@@ -300,6 +317,7 @@ async def search_documents(
         tz=tz,
         folder_id=folder_id,
         entity_id=entity_id,
+        match_any=match_any,
     )
     if not has_criteria:
         return [], 0
@@ -356,3 +374,24 @@ async def search_documents(
         })
 
     return results, total
+
+
+# Reciprocal rank fusion constant: the usual 60 keeps one list's top hit from
+# swamping documents both lists rank well.
+RRF_K = 60
+
+
+def fuse_rrf(*ranked_lists: list[dict], k: int = RRF_K) -> list[dict]:
+    """Fuse ranked result lists by reciprocal rank (sum of 1 / (k + rank)).
+
+    A document's row comes from the first list that has it, so pass the
+    keyword list first to keep its highlighted snippet.
+    """
+    scores: dict = {}
+    first: dict = {}
+    for results in ranked_lists:
+        for pos, r in enumerate(results):
+            scores[r["id"]] = scores.get(r["id"], 0.0) + 1.0 / (k + pos + 1)
+            first.setdefault(r["id"], r)
+    order = sorted(scores, key=lambda i: scores[i], reverse=True)
+    return [{**first[i], "rank": round(scores[i], 6)} for i in order]

@@ -12,10 +12,30 @@ from app.dependencies import get_accessible_production_ids
 from app.services.audit import log_action
 from app.schemas import SearchResponse, SearchResult
 from app.services.families import parent_fields, parent_refs_for_ids
-from app.services.search import require_entity_in_scope, resolve_tz, search_documents
+from app.services.search import fuse_rrf, require_entity_in_scope, resolve_tz, search_documents
 from app.services.semantic_search import semantic_search
 
 router = APIRouter(prefix="/api", tags=["search"])
+
+# Candidates taken from each arm of a hybrid search before fusing.
+HYBRID_POOL = 200
+
+
+async def hybrid_search(db, q, *, production_id, page, per_page, accessible_production_ids):
+    """Keyword (any word, weighted fields) + meaning-based hits, fused by
+    reciprocal rank. Without embeddings the semantic arm is empty and this is
+    a keyword search."""
+    keyword, _ = await search_documents(
+        db, q, production_id=production_id, page=1, per_page=HYBRID_POOL,
+        accessible_production_ids=accessible_production_ids, match_any=True,
+    )
+    semantic, _ = await semantic_search(
+        db, q, production_id=production_id, page=1, per_page=HYBRID_POOL,
+        accessible_production_ids=accessible_production_ids,
+    )
+    fused = fuse_rrf(keyword, semantic)
+    start = (page - 1) * per_page
+    return fused[start:start + per_page], len(fused)
 
 
 @router.get("/search", response_model=SearchResponse)
@@ -58,16 +78,16 @@ async def search(
 
     results: list[dict] = []
     total = 0
-    # Vector search over document chunks. Only when no metadata/file-type
-    # filters are active (the semantic path doesn't support them), and falls
-    # through to full-text when it yields nothing (e.g. embeddings not
-    # available — no Voyage key or not yet generated).
+    # Semantic ("Ask") search is hybrid: keyword + vector hits fused by rank,
+    # so exact matches always surface. Only when no filters are active (the
+    # vector arm doesn't support them); falls through to full-text when it
+    # yields nothing.
     has_email = bool(email_address and email_address.strip())
     has_dates = date_from is not None or date_to is not None
     if (mode == "semantic" and q.strip() and not metadata_filters and not file_type
             and not source_party and not source_type and not has_email and not has_dates
             and folder_id is None and entity_id is None):
-        results, total = await semantic_search(
+        results, total = await hybrid_search(
             db, q, production_id=production_id, page=page, per_page=per_page,
             accessible_production_ids=accessible,
         )
