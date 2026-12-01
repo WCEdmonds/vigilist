@@ -34,6 +34,8 @@ import { AuthProvider, useAuth } from './hooks/useAuth';
 import { getInitialUrlState, useSyncUrl } from './hooks/useUrlState';
 import { useOnboarding } from './hooks/useOnboarding';
 import { useChat } from './hooks/useChat';
+import { useDocColumns } from './hooks/useDocColumns';
+import ColumnPicker from './components/ColumnPicker';
 import { SLIDES } from './onboarding/slides';
 import { detectSearchMode, type SearchMode } from './utils/searchMode';
 import type { BatesCandidate, ChipEntity, DocumentSummary, FolderInfo, ProductionInfo, ReviewBatch, SearchExtras, SearchResult, SearchSort, Tag } from './types';
@@ -80,6 +82,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   const [allTags, setAllTags] = useState<Tag[]>([]);
   const [showBulkTagPicker, setShowBulkTagPicker] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
+  const docCols = useDocColumns();
   const [filterTagId, setFilterTagId] = useState<number | null>(null);
   const [filterFileType, setFilterFileType] = useState<string>('');
   const [sortBy, setSortBy] = useState<string>('bates');
@@ -1070,7 +1073,8 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                         disabled={!listEntityOk} title={listEntityOk ? undefined : ENTITY_UPDATING}>
                   Export CSV
                 </button>
-<div className="view-toggle">
+{viewMode === 'list' && <ColumnPicker {...docCols} />}
+                <div className="view-toggle">
                   <button
                     className={`view-toggle-btn ${viewMode === 'list' ? 'active' : ''}`}
                     onClick={() => setViewMode('list')}
@@ -1108,13 +1112,13 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                         </div>
                       </th>
                       <th>Bates Range</th>
-                      <th>Title</th>
-                      <th>File Name</th>
-                      <th style={{ width: 80 }}>Type</th>
-                      <th>People/Orgs</th>
-                      <th>Pages</th>
-                      <th>Tags</th>
-                      <th>Notes</th>
+                      {docCols.show('title') && <th>Title</th>}
+                      {docCols.show('filename') && <th>File Name</th>}
+                      {docCols.show('type') && <th style={{ width: 80 }}>Type</th>}
+                      {docCols.show('people') && <th>People/Orgs</th>}
+                      {docCols.show('pages') && <th>Pages</th>}
+                      {docCols.show('tags') && <th>Tags</th>}
+                      {docCols.show('notes') && <th>Notes</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -1137,7 +1141,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                             </span>
                           )}
                         </td>
-                        <td style={{ fontSize: 'var(--text-xs)', color: 'var(--color-neutral-600)', maxWidth: 340, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {docCols.show('title') && <td style={{ fontSize: 'var(--text-xs)', color: 'var(--color-neutral-600)', maxWidth: 340, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {d.processing_status !== 'complete' && (
                             <span className="badge badge-yellow" style={{ marginRight: 6, fontSize: 9 }}>Processing</span>
                           )}
@@ -1152,12 +1156,12 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                             <AttachmentBadge parentId={d.parent_id} parentTitle={d.parent_title} parentBates={d.parent_bates}
                               parentIsEmail={d.parent_is_email} onOpenParent={setViewDocId} />
                           </div>
-                        </td>
-                        <td className="meta-cell" title={d.original_filename ?? undefined}
+                        </td>}
+                        {docCols.show('filename') && <td className="meta-cell" title={d.original_filename ?? undefined}
                           style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {d.original_filename ?? '—'}
-                        </td>
-                        <td className="meta-cell">
+                        </td>}
+                        {docCols.show('type') && <td className="meta-cell">
                           <span className={`badge badge-${
                             d.file_type === 'video' ? 'purple' :
                             d.file_type === 'audio' ? 'blue' :
@@ -1170,10 +1174,10 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                           }`} style={{ fontSize: 10, textTransform: 'capitalize' }}>
                             {d.file_type === 'document' ? 'DOC' : d.file_type === 'pdf' ? 'PDF' : d.file_type}
                           </span>
-                        </td>
-                        <td className="meta-cell"><div className="entity-chip-row">{(entityChips[d.id] || []).slice(0, 3).map(entityChip)}</div></td>
-                        <td className="meta-cell">{d.page_count}</td>
-                        <td>
+                        </td>}
+                        {docCols.show('people') && <td className="meta-cell"><div className="entity-chip-row">{(entityChips[d.id] || []).slice(0, 3).map(entityChip)}</div></td>}
+                        {docCols.show('pages') && <td className="meta-cell">{d.page_count}</td>}
+                        {docCols.show('tags') && <td>
                           <div className="tags-cell">
                             {d.tags?.map(tag => (
                               <span key={tag.id} className={`badge ${COLOR_MAP[tag.color] || 'badge-gray'}`}>
@@ -1181,12 +1185,12 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                               </span>
                             ))}
                           </div>
-                        </td>
-                        <td className="meta-cell">
+                        </td>}
+                        {docCols.show('notes') && <td className="meta-cell">
                           {d.note_count > 0 && (
                             <span className="badge badge-blue">{d.note_count}</span>
                           )}
-                        </td>
+                        </td>}
                       </tr>
                     ))}
                   </tbody>
