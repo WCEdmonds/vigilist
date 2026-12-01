@@ -65,3 +65,31 @@ def test_pdf_batch_commits_before_each_render(monkeypatch):
     # session's connection to the pool. (_persist/_incr are mocked, so the
     # only commits observable here are the pre-render releases.)
     assert events == ["commit", "work", "commit", "work"]
+
+
+def test_missing_titles_commits_before_the_model_call(monkeypatch):
+    """Prod incident 2026-12-01: a 2,190-doc native load left 845 docs
+    untitled. ``generate_missing_titles`` held the SELECT's transaction open
+    across ~14 minutes of title calls, Neon closed the idle connection, and
+    the final UPDATE died "connection is closed". The job never finalized and
+    every Cloud Tasks retry re-paid all the title calls. The connection must
+    go back to the pool before the model is called."""
+    from app.config import settings
+    from tests.fakes import FakeResult, FakeSession
+
+    doc = SimpleNamespace(id="d1", title=None, text_content="ACME memo", metadata_={})
+    db = FakeSession(responders=[("FROM documents", FakeResult(items=[doc]))])
+    seen = {}
+
+    async def fake_titles(texts):
+        seen["commits_before_model"] = db.commits
+        return {d: "ACME Memo" for d, _ in texts}
+
+    monkeypatch.setattr(ingest_mod, "generate_titles_batch", fake_titles)
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
+
+    asyncio.run(ingest_mod.generate_missing_titles(db, 1, []))
+
+    assert seen["commits_before_model"] == 1
+    assert doc.title == "ACME Memo"
+    assert db.commits == 2
