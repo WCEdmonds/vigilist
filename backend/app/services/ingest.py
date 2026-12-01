@@ -708,6 +708,11 @@ async def generate_missing_titles(
                if "titles" not in ((d.metadata_ or {}).get("ai_refused") or [])]
     targets = askable if ai_limit is None else askable[:max(ai_limit, 0)]
     if settings.anthropic_api_key and targets:
+        # Hand the connection back before the (possibly many-minute) title
+        # calls: an open transaction held across them is killed by Neon and
+        # the final UPDATE dies "connection is closed" (#87, #88).
+        # expire_on_commit=False keeps the loaded docs usable.
+        await db.commit()
         try:
             texts_for_titles = [(str(d.id), d.text_content) for d in targets]
             if ai_timeout_s is None:
