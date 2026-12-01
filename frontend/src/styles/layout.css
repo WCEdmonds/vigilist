@@ -1694,3 +1694,38 @@ button.filter-chip .remove,
   overflow: hidden;
   max-width: 300px;
 }
+
+/* Document-list column chooser (native <details> dropdown). */
+.column-picker {
+  position: relative;
+}
+.column-picker > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.column-picker > summary::-webkit-details-marker {
+  display: none;
+}
+.column-picker-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  min-width: 180px;
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.column-picker-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.column-picker-reset {
+  align-self: flex-start;
+  margin-top: var(--space-1);
+}
