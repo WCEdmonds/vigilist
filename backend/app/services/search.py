@@ -14,14 +14,16 @@ from app.models import Document, EntityMention, FolderDocument
 # Characters allowed inside a tsquery lexeme. Everything else (quotes,
 # tsquery operators, punctuation) is stripped so user input can never
 # change the query structure or escape the string.
-_LEXEME_STRIP_RE = re.compile(r"[^\w-]+", re.UNICODE)
-# Where one typed token becomes several indexed words: "@" and "." (the index
-# splits addresses and domains there) and apostrophes (Postgres' parser does).
-_TOKEN_SPLIT_RE = re.compile(r"[@.'’]+")
+_LEXEME_STRIP_RE = re.compile(r"[^\w/-]+", re.UNICODE)
+# Where one typed token becomes several indexed words: any punctuation except
+# "-" and "/". The index splits addresses and domains at "@" and "."; Postgres'
+# parser splits at apostrophes, ":" (7:00) and dashes (22–23), but keeps
+# hyphenated words and slashed dates (5/18, 05/18/2023) whole.
+_TOKEN_SPLIT_RE = re.compile(r"[^\w/-]+", re.UNICODE)
 
 
 def _sanitize_lexeme(word: str) -> str:
-    """Reduce a word to a safe tsquery lexeme (letters/digits/_/- only)."""
+    """Reduce a word to a safe tsquery lexeme (letters/digits/_/-// only)."""
     cleaned = _LEXEME_STRIP_RE.sub("", word).lower()
     # A lexeme must contain at least one word character — a bare "-" or
     # leftover punctuation would be a tsquery syntax error.
@@ -55,7 +57,9 @@ def build_tsquery(user_query: str, default_op: str = "&") -> str:
     items: list[tuple[str, str]] = []  # (kind, text); kind: operand|and|or|not
     phrase_idx = 0
     for token in remaining.split():
-        upper = token.upper()
+        # Operators only in capitals: a lowercase "not"/"and"/"or" in pasted
+        # text ("did not stop") is a word.
+        op = token
         if token == "__PHRASE__":
             if phrase_idx < len(phrases):
                 words = [_sanitize_lexeme(p) for w in phrases[phrase_idx].split()
@@ -64,11 +68,11 @@ def build_tsquery(user_query: str, default_op: str = "&") -> str:
                 phrase_idx += 1
                 if words:
                     items.append(("operand", "(" + " <-> ".join(words) + ")"))
-        elif upper == "AND":
+        elif op == "AND":
             items.append(("and", "&"))
-        elif upper == "OR":
+        elif op == "OR":
             items.append(("or", "|"))
-        elif upper == "NOT":
+        elif op == "NOT":
             items.append(("not", "!"))
         else:
             prefix = token.endswith("*")

@@ -49,7 +49,8 @@ async def _seed(db):
 
     long_body = " ".join(["widget"] * 400 + ["filler text about many things"] * 200)
     docs = {
-        "email": doc("ACME001044", file_type="email", email_subject="Quarterly gasket recall",
+        "email": doc("ACME001044", file_type="email",
+                     email_subject="Quarterly gasket recall – Mon 5/18, 7:00",
                      email_from="Pat O'Brien <pat.obrien@acme.com>", email_to="lee@vendorco.com",
                      text_content="Please see the attached figures."),
         "titled": doc("ACME001045", title="Widget pricing memo", text_content="Short note."),
@@ -136,3 +137,7 @@ def test_body_only_vector_write_is_replaced_by_the_full_vector():
         return [r["id"] for r in results] == [ids["email"]]
 
     assert _run(go)
+
+
+def test_subject_with_dates_and_times_is_searchable():
+    assert _search("Quarterly gasket recall – Mon 5/18, 7:00")[0] == ["email"]
