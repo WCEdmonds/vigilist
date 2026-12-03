@@ -1,4 +1,4 @@
-"""Unpack a large PST once: download, survey and explode it to Storage.
+"""Unpack a large PST (or mbox) once: download, survey and explode it to Storage.
 
 Runs only in the ``vigilist-pst-explode`` Cloud Run Job (8 vCPU, 32 GiB): the
 PST is copied into in-memory /tmp with a sliced download, read locally with
@@ -17,7 +17,8 @@ traversal position, so chunk workers never open the PST:
 
 ``prefix = productions/{pid}/exploded/{job_id}/{sha1(storage_path)[:12]}``.
 The survey is built in the same walk, so its positions and the exploded
-positions cannot disagree.
+positions cannot disagree. An .mbox has no folders: its messages are folder 0
+(``explode_mbox``), read with the stdlib ``mailbox`` one message at a time.
 """
 
 from __future__ import annotations
@@ -200,6 +201,18 @@ class _Uploader:
             raise self._error
 
 
+def _submit_item(up: "_Uploader", parsed: ParsedMessage, kind: str, folder_path: str,
+                 prefix: str, fi: int, pos: int) -> dict:
+    """Upload one parsed item (attachments, then its JSON); returns its
+    manifest entry."""
+    doc, blobs = serialize_item(parsed, kind, folder_path, prefix, fi, pos)
+    for obj, data in blobs:
+        up.submit(obj, data, "application/octet-stream")
+    up.submit(item_object(prefix, fi, pos), doc, "application/json")
+    errors = "; ".join(parsed.read_errors)[:2000] or None
+    return {"kind": kind, "ok": True, "error": errors}
+
+
 def explode(handle, prefix: str, put, *, workers: int = EXPLODE_UPLOAD_WORKERS,
             retry_sleep: float = 1.0, progress: Progress | None = None) -> ContainerSurvey:
     """Write every item of the opened PST under ``prefix`` and return its
@@ -234,19 +247,77 @@ def explode(handle, prefix: str, put, *, workers: int = EXPLODE_UPLOAD_WORKERS,
                                            "error": f"item could not be read: {short_error(e)}"}
                     unreadable += 1
                     continue
-                doc, blobs = serialize_item(parsed, kind, path, prefix, fi, pos)
-                for obj, data in blobs:
-                    up.submit(obj, data, "application/octet-stream")
-                up.submit(item_object(prefix, fi, pos), doc, "application/json")
-                errors = "; ".join(parsed.read_errors)[:2000] or None
-                partial += 1 if errors else 0
-                positions[str(pos)] = {"kind": kind, "ok": True, "error": errors}
+                positions[str(pos)] = _submit_item(up, parsed, kind, path, prefix, fi, pos)
+                partial += 1 if positions[str(pos)]["error"] else 0
             manifest = json.dumps({"folder_path": path, "positions": positions}).encode("ascii")
             up.submit(manifest_object(prefix, fi), manifest, "application/json")
     finally:
         up.close()
     logger.info("Exploded %s: %d items (%d partly read, %d unreadable), %d objects",
                 prefix, items, partial, unreadable, up.uploaded)
+    return builder.result
+
+
+MBOX_EXTS = {".mbox"}
+
+
+def is_mbox(storage_path: str) -> bool:
+    return os.path.splitext(storage_path)[1].lower() in MBOX_EXTS
+
+
+def mbox_folder_path(storage_path: str) -> str:
+    """An mbox has no folders: its messages form one folder named after the file."""
+    return os.path.splitext(os.path.basename(storage_path))[0]
+
+
+def explode_mbox(local_path: str, storage_path: str, prefix: str, put, *,
+                 workers: int = EXPLODE_UPLOAD_WORKERS, retry_sleep: float = 1.0,
+                 progress: Progress | None = None) -> ContainerSurvey:
+    """Write every message of a local .mbox under ``prefix`` (the same layout
+    as a PST, as folder 0) and return its survey.
+
+    ``mailbox.mbox`` indexes message offsets and reads one message at a time,
+    so memory stays flat whatever the file size."""
+    import mailbox
+
+    from app.services.email_parse import _parse_eml_bytes
+
+    builder = SurveyBuilder(storage_path)
+    path = mbox_folder_path(storage_path)
+    f = builder.folder(0, path)
+    up = _Uploader(put, workers, retry_sleep)
+    positions: dict[str, dict] = {}
+    partial = unreadable = 0
+    box = mailbox.mbox(local_path, create=False)
+    try:
+        for pos, key in enumerate(box.keys()):
+            if progress is not None:
+                progress.bump()
+            try:
+                raw = box.get_bytes(key)
+            except Exception as e:
+                builder.add(f, "email", 0)
+                positions[str(pos)] = {"kind": "email", "ok": False,
+                                       "error": f"message could not be read: {short_error(e)}"}
+                unreadable += 1
+                continue
+            builder.add(f, "email", len(raw))
+            try:
+                parsed = _parse_eml_bytes(raw)
+            except Exception as e:
+                positions[str(pos)] = {"kind": "email", "ok": False,
+                                       "error": f"message could not be parsed: {short_error(e)}"}
+                unreadable += 1
+                continue
+            positions[str(pos)] = _submit_item(up, parsed, "email", path, prefix, 0, pos)
+            partial += 1 if positions[str(pos)]["error"] else 0
+        manifest = json.dumps({"folder_path": path, "positions": positions}).encode("ascii")
+        up.submit(manifest_object(prefix, 0), manifest, "application/json")
+    finally:
+        box.close()
+        up.close()
+    logger.info("Exploded mbox %s: %d messages (%d partly read, %d unreadable), %d objects",
+                prefix, len(positions), partial, unreadable, up.uploaded)
     return builder.result
 
 
@@ -258,7 +329,9 @@ def unpack_container(production_id: int, job_id: str, storage_path: str,
     size = storage.get_size(storage_path)
     if size > MAX_UNPACK_BYTES:
         raise PermanentSurveyFailure(too_large_line(os.path.basename(storage_path), size))
-    local = os.path.join(tmp_dir or tempfile.gettempdir(), f"explode-{container_key(storage_path)}.pst")
+    mbox = is_mbox(storage_path)
+    ext = ".mbox" if mbox else ".pst"
+    local = os.path.join(tmp_dir or tempfile.gettempdir(), f"explode-{container_key(storage_path)}{ext}")
     started = time.monotonic()
     try:
         storage.download_sliced(storage_path, local)
@@ -266,10 +339,15 @@ def unpack_container(production_id: int, job_id: str, storage_path: str,
             progress.bump()
         logger.info("Downloaded %s in %.0f s", storage_path, time.monotonic() - started)
         prefix = explode_prefix(production_id, job_id, storage_path)
-        with pst_reader.open_pst(local, storage_path) as handle:
-            result = explode(handle, prefix,
-                             lambda path, data, ct: storage.upload_bytes(data, path, content_type=ct),
-                             progress=progress)
+
+        def put(path, data, ct):
+            storage.upload_bytes(data, path, content_type=ct)
+
+        if mbox:
+            result = explode_mbox(local, storage_path, prefix, put, progress=progress)
+        else:
+            with pst_reader.open_pst(local, storage_path) as handle:
+                result = explode(handle, prefix, put, progress=progress)
     finally:
         try:
             os.remove(local)
