@@ -99,3 +99,23 @@ def test_bates_number_is_one_lexeme():
 
 def test_phrase_splits_addresses_too():
     assert build_tsquery('"wrote to bob@acme.com"') == "(wrote <-> to <-> bob <-> acme <-> com)"
+
+
+def test_dates_and_times_match_how_postgres_indexes_them():
+    # Postgres keeps "5/18" and "05/18/2023" whole but splits "7:00" and
+    # "22–23" into separate numbers; the query must do the same.
+    assert build_tsquery("Marisol 5/18") == "marisol & 5/18"
+    assert build_tsquery("05/18/2023") == "05/18/2023"
+    assert build_tsquery("7:00") == "(7 <-> 00)"
+    assert build_tsquery("April 22–23") == "april & (22 <-> 23)"
+
+
+def test_trailing_punctuation_does_not_make_a_phrase():
+    assert build_tsquery("yard, schedule;") == "yard & schedule"
+
+
+def test_only_uppercase_operators_are_operators():
+    # "did not stop" in a pasted subject is words, not a NOT clause.
+    assert build_tsquery("motor did not stop") == "motor & did & not & stop"
+    assert build_tsquery("salt and pepper or not") == "salt & and & pepper & or & not"
+    assert build_tsquery("smith NOT jones") == "smith & !jones"
