@@ -6,6 +6,8 @@ interface Props {
   doc: DocumentDetail;
   /** Called with the refreshed document once its pages exist. */
   onReady: (doc: DocumentDetail) => void;
+  /** Hide the notice again before preparing starts. */
+  onDismiss?: () => void;
 }
 
 const POLL_MS = 3000;
@@ -15,7 +17,7 @@ const GIVE_UP_MS = 10 * 60 * 1000;
  * Turn an imageless email, PDF or image into page images so it can be
  * redacted. Imaging runs on the server; this polls until it finishes.
  */
-export default function PreparePages({ doc, onReady }: Props) {
+export default function PreparePages({ doc, onReady, onDismiss }: Props) {
   const [status, setStatus] = useState(doc.imaging_status ?? null);
   const [error, setError] = useState(doc.imaging_error ?? null);
   const [slow, setSlow] = useState(false);
@@ -84,6 +86,9 @@ export default function PreparePages({ doc, onReady }: Props) {
         <>
           <span>To redact this {doc.file_type === 'email' ? 'email' : 'document'}, prepare it as pages first.</span>
           <button type="button" className="btn btn-secondary btn-xs" onClick={start}>Prepare pages for redaction</button>
+          {onDismiss && (
+            <button type="button" className="btn btn-ghost btn-xs" onClick={onDismiss}>Cancel</button>
+          )}
         </>
       )}
     </div>

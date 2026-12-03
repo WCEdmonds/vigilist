@@ -122,6 +122,45 @@
   overflow: hidden;
 }
 
+/* Right sidebar as an on-demand popout: overlays the document instead of
+   taking a column, so the viewer keeps its full width while it is closed. */
+.viewer-layout-with-drawer {
+  position: relative;
+}
+
+.viewer-sidebar.viewer-sidebar-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 15;
+  max-width: 100%;
+  box-shadow: -8px 0 24px rgba(44, 62, 107, 0.14);
+}
+
+.viewer-sidebar-close {
+  flex-shrink: 0;
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--color-neutral-500);
+  font-size: var(--text-lg);
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.viewer-sidebar-close:hover {
+  background: var(--color-neutral-100);
+  color: var(--color-neutral-700);
+}
+
+.cb-action[aria-pressed="true"] {
+  background: rgba(245, 240, 232, 0.18);
+  border-color: rgba(245, 240, 232, 0.6);
+}
+
 /* ── Image Panel ── */
 
 .image-toolbar {

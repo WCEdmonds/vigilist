@@ -12,6 +12,7 @@ import PreparePages from './PreparePages';
 import RedactionToolbar from './RedactionToolbar';
 import RedactionsPanel from './RedactionsPanel';
 import { useRedactions } from '../hooks/useRedactions';
+import { useStoredFlag } from '../hooks/useStoredFlag';
 import TextPanel from './TextPanel';
 import AnnotationPopover from './AnnotationPopover';
 import AnnotationSidebar from './AnnotationSidebar';
@@ -40,6 +41,13 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
   const [centerTab, setCenterTab] = useState<CenterTab>('images');
   // Pages were just prepared here: show them instead of the email view.
   const [justPrepared, setJustPrepared] = useState(false);
+  // The user asked to redact a document that has no page images yet: show
+  // the "prepare it as pages first" notice. Reset on every navigation so
+  // prev/next never surfaces it on its own.
+  const [redactRequested, setRedactRequested] = useState(false);
+  // Right info sidebar (Text / Metadata / Summary / Redactions) is a popout,
+  // closed by default; the user's choice is remembered in this browser.
+  const [infoOpen, setInfoOpen] = useStoredFlag('vigilist.viewer.infoOpen', false);
   const [nextId, setNextId] = useState<string | null>(null);
   const [summary, setSummary] = useState<string | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -87,6 +95,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
     setSummary(null);
     setCenterTab('images');
     setJustPrepared(false);
+    setRedactRequested(false);
     setRedactMode(false);
     setRedactPreview(false);
     setAnnotations([]);
@@ -139,6 +148,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
   const handleSummarize = async () => {
     setSummaryLoading(true);
     setRightTab('summary');
+    setInfoOpen(true);
     try {
       const res = await summarizeDocument(docId);
       setSummary(res.summary);
@@ -313,8 +323,12 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
   );
 
   const showCenterTabs = hasImages && (hasNative || isEmail);
-  const showPreparePages = !hasImages && (!!doc.imageable
-    || ['queued', 'running', 'failed'].includes(doc.imaging_status ?? ''));
+  // Imaging already under way (or failed) is real status, so always show it;
+  // the idle "prepare it as pages first" notice only after the user asks to redact.
+  const imagingActive = ['queued', 'running', 'failed'].includes(doc.imaging_status ?? '');
+  const canPreparePages = !hasImages && !!doc.imageable;
+  const showPreparePages = !hasImages && (imagingActive || (canPreparePages && redactRequested));
+  const showRedactButton = canPreparePages && !showPreparePages;
 
   const isProcessing = doc.processing_status !== 'complete';
 
@@ -323,7 +337,10 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
     if (!showPreparePages) return panel;
     return (
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-        <PreparePages key={doc.id} doc={doc} onReady={handlePagesReady} />
+        <PreparePages
+          key={doc.id} doc={doc} onReady={handlePagesReady}
+          onDismiss={imagingActive ? undefined : () => setRedactRequested(false)}
+        />
         {panel}
       </div>
     );
@@ -435,6 +452,14 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
             )}
           </div>
           <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            {showRedactButton && (
+              <button
+                onClick={() => setRedactRequested(true)}
+                style={{ background: 'rgba(255,255,255,0.15)', border: 'none', color: '#fff', borderRadius: 4, padding: '6px 10px', cursor: 'pointer', fontSize: 12, lineHeight: 1 }}
+              >
+                Redact
+              </button>
+            )}
             <button
               onClick={handleDownload}
               aria-label="Download"
@@ -549,7 +574,19 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
         <button className="cb-action" onClick={onBack}>← Back</button>
         <span className="viewer-bar-logo">Vigilist</span>
         <div className="cb-actions">
+          {showRedactButton && (
+            <button className="cb-action" onClick={() => setRedactRequested(true)} title="Redact this document">Redact</button>
+          )}
           <button className="cb-action" onClick={handleDownload}>Download File</button>
+          <button
+            className="cb-action"
+            aria-pressed={infoOpen}
+            aria-controls="viewer-info-sidebar"
+            title={infoOpen ? 'Hide text, metadata and summary' : 'Show text, metadata and summary'}
+            onClick={() => setInfoOpen(o => !o)}
+          >
+            Details
+          </button>
         </div>
       </div>
 
@@ -557,7 +594,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
       <DocumentNav doc={doc} onNavigate={onNavigate} searchQuery={searchQuery} onTitleChanged={(title) => setDoc(prev => prev ? { ...prev, title } : prev)} docIds={docIds} />
 
       {/* Main content — three-column layout */}
-      <div className="viewer-layout">
+      <div className="viewer-layout viewer-layout-with-drawer">
         {/* LEFT SIDEBAR — Actions */}
         <div className="viewer-left-sidebar">
           {/* Tags */}
@@ -663,8 +700,9 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
           {renderCenterPanel()}
         </div>
 
-        {/* RIGHT SIDEBAR — Info (read-only) */}
-        <div className="viewer-sidebar">
+        {/* RIGHT SIDEBAR — Info (read-only), a popout opened from "Details" */}
+        {infoOpen && (
+        <div className="viewer-sidebar viewer-sidebar-drawer" id="viewer-info-sidebar" role="complementary" aria-label="Document details">
           <div className="tabs">
             <button className={`tab ${rightTab === 'text' ? 'active' : ''}`} onClick={() => setRightTab('text')}>
               Text
@@ -680,6 +718,9 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
                 Redactions{red.redactions.length ? ` (${red.redactions.length})` : ''}
               </button>
             )}
+            <button type="button" className="viewer-sidebar-close" aria-label="Close details" title="Close" onClick={() => setInfoOpen(false)}>
+              ×
+            </button>
           </div>
 
           <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
@@ -728,6 +769,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
             )}
           </div>
         </div>
+        )}
       </div>
 
       {popover && (
@@ -753,6 +795,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
           onOpenDocument={(targetDocId, entityId) => {
             setFocusEntityId(entityId);
             setRightTab('text');
+            setInfoOpen(true);
             if (targetDocId !== docId) {
               pendingFocusRef.current = entityId;
               onNavigate(targetDocId);
