@@ -1,8 +1,8 @@
-"""Large-container (multi-GB PST/OST) ingest: detection, survey, selection.
+"""Large-container (multi-GB PST/OST, large mbox) ingest: detection, survey, selection.
 
-Containers at or above ``settings.large_container_bytes`` skip the readpst
-batch path. Each is unpacked once by the ``vigilist-pst-explode`` Cloud Run
-Job (``pst_explode``): downloaded, surveyed and exploded to Storage, so the
+Containers at or above ``settings.large_container_bytes`` (mbox:
+``settings.large_mbox_bytes``) skip the readpst/mailbox batch path. Each is
+unpacked once by the ``vigilist-pst-explode`` Cloud Run Job (``pst_explode``): downloaded, surveyed and exploded to Storage, so the
 user can see counts and cost before any paid work starts and chunk workers
 never open the PST. The uploader's type selection is then planned into fixed
 chunks, one Cloud Task each.
@@ -22,7 +22,8 @@ from app.services.pst_reader import ITEM_TYPES, ContainerSurvey
 
 logger = logging.getLogger(__name__)
 
-LARGE_CONTAINER_EXTS = {".pst", ".ost"}
+LARGE_CONTAINER_EXTS = {".pst", ".ost", ".mbox"}
+_MBOX_EXTS = {".mbox"}
 
 
 # Import-time snapshot for display; `is_large_container` reads settings live.
@@ -31,7 +32,10 @@ LARGE_CONTAINER_BYTES = settings.large_container_bytes
 
 def is_large_container(item: dict) -> bool:
     ext = os.path.splitext(item.get("filename") or "")[1].lower()
-    return ext in LARGE_CONTAINER_EXTS and int(item.get("size") or 0) >= settings.large_container_bytes
+    if ext not in LARGE_CONTAINER_EXTS:
+        return False
+    limit = settings.large_mbox_bytes if ext in _MBOX_EXTS else settings.large_container_bytes
+    return int(item.get("size") or 0) >= limit
 
 
 def large_source_key(storage_path: str) -> str:

@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     # .pst/.ost at or above this many bytes take the large-container (unpack
     # once, chunked) path instead of readpst. Lowered only for local manual testing.
     large_container_bytes: int = 1_000_000_000
+    # .mbox at or above this size takes the same path: the normal path holds
+    # the file, a temp copy and every parsed message in memory at once.
+    large_mbox_bytes: int = 250_000_000
     # Cloud Run Job that unpacks each large container once (backend-deploy.yml).
     explode_job_name: str = "vigilist-pst-explode"
 
