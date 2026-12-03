@@ -25,6 +25,19 @@ const CANONICAL_FIELDS = [
   'email_cc', 'email_bcc', 'email_subject',
 ] as const;
 
+// Where a selected file lands under the load's storage prefix.
+//
+// From Select Folder, webkitRelativePath is "<chosen folder>/<sub/path>" and
+// the chosen folder's own name is dropped, so DATA/, IMAGES/ etc. sit at the
+// load root where the backend looks for them. From Select Files it is empty —
+// individually picked files have no folder — so the file goes at the root by
+// name, exactly where a flat folder's files would have gone.
+function uploadRelativePath(file: Pick<File, 'name' | 'webkitRelativePath'>): string {
+  const rel = file.webkitRelativePath || '';
+  if (!rel) return file.name;
+  return rel.split('/').slice(1).join('/') || file.name;
+}
+
 export default function IngestWizard({ onClose, onComplete, existingProduction, resumeJobId }: Props) {
   const [name, setName] = useState('');
   const [target, setTarget] = useState<'existing' | 'new'>(existingProduction ? 'existing' : 'new');
@@ -45,6 +58,11 @@ export default function IngestWizard({ onClose, onComplete, existingProduction, 
   const [mappingProdId, setMappingProdId] = useState<number | null>(null);
   const totalFilesRef = useRef<number>(0);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const filesInputRef = useRef<HTMLInputElement>(null);
+  // How the current selection was made. Individually picked files carry no
+  // folder structure, so a Relativity load (which needs DATA/ and IMAGES/)
+  // can only come from a folder.
+  const [pickedAs, setPickedAs] = useState<'folder' | 'files'>('folder');
   const [classifyEstimate, setClassifyEstimate] = useState<ClassifyEstimate | null>(null);
   const [classifyEstimateFailed, setClassifyEstimateFailed] = useState(false);
   const [shouldClassify, setShouldClassify] = useState(true);
@@ -73,10 +91,13 @@ export default function IngestWizard({ onClose, onComplete, existingProduction, 
     }
   }, []);
 
-  const handleFolderSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleSelect = (as: 'folder' | 'files') => (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
+    // Clear the input so choosing the same folder/files again still fires
+    // onChange (e.g. after switching between the two pickers).
+    const selected = fileList ? Array.from(fileList) : [];
+    e.target.value = '';
     if (!fileList) return;
-    const selected = Array.from(fileList);
 
     const hasDat = selected.some(f => {
       const path = f.webkitRelativePath.toUpperCase();
@@ -85,10 +106,11 @@ export default function IngestWizard({ onClose, onComplete, existingProduction, 
     const pdfCount = selected.filter(f => f.name.toLowerCase().endsWith('.pdf')).length;
 
     if (selected.length === 0) {
-      setError('No files found in the selected folder.');
+      setError(as === 'folder' ? 'No files found in the selected folder.' : 'No files selected.');
       setFiles([]);
       return;
     }
+    setPickedAs(as);
 
     // Auto-detect and pre-select the most likely mode
     const detected: 'relativity' | 'generic_pdf' | 'native' = hasDat
@@ -113,7 +135,9 @@ export default function IngestWizard({ onClose, onComplete, existingProduction, 
       return path.includes('/DATA/') && path.endsWith('.DAT');
     });
     const pdfCount = files.filter(f => f.name.toLowerCase().endsWith('.pdf')).length;
-    if (next === 'relativity' && !hasDat) {
+    if (next === 'relativity' && pickedAs === 'files') {
+      setModeWarning('Relativity loads need the whole production folder (DATA/, IMAGES/, …) — use Select Folder instead.');
+    } else if (next === 'relativity' && !hasDat) {
       setModeWarning('No DATA/*.dat file found in this folder — Relativity ingest will fail.');
     } else if (next === 'generic_pdf' && pdfCount === 0) {
       setModeWarning('No PDF files found in this folder.');
@@ -169,8 +193,7 @@ export default function IngestWizard({ onClose, onComplete, existingProduction, 
 
       const uploadFile = (file: File): Promise<void> =>
         new Promise((resolve, reject) => {
-          const parts = file.webkitRelativePath.split('/');
-          const relativePath = parts.slice(1).join('/');
+          const relativePath = uploadRelativePath(file);
           // Every load gets its own namespace so a second load's DAT/OPT and
           // control numbering can't collide with earlier loads.
           const storagePath = `productions/${production_id}/raw/loads/${loadId}/${relativePath}`;
@@ -589,22 +612,38 @@ export default function IngestWizard({ onClose, onComplete, existingProduction, 
                 </div>
                 <div>
                   <label style={{ display: 'block', fontSize: 'var(--text-xs)', fontWeight: 'var(--font-semibold)', color: 'var(--color-neutral-500)', marginBottom: 'var(--space-1)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                    Production Folder
+                    Production Folder or Files
                   </label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
                     <button className="btn btn-secondary btn-sm" onClick={() => folderInputRef.current?.click()}>
                       Select Folder
                     </button>
+                    <button className="btn btn-secondary btn-sm" onClick={() => filesInputRef.current?.click()}>
+                      Select Files
+                    </button>
                     <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-neutral-500)' }}>
-                      {files.length > 0 ? `${files.length} files selected` : 'No folder selected'}
+                      {files.length > 0
+                        ? `${files.length} file${files.length === 1 ? '' : 's'} selected`
+                        : 'Nothing selected'}
                     </span>
                     <input
                       ref={folderInputRef}
                       type="file"
-                      onChange={handleFolderSelect}
+                      onChange={handleSelect('folder')}
                       style={{ display: 'none' }}
                       multiple
                     />
+                    <input
+                      ref={filesInputRef}
+                      type="file"
+                      onChange={handleSelect('files')}
+                      style={{ display: 'none' }}
+                      multiple
+                    />
+                  </div>
+                  <div style={{ marginTop: 'var(--space-1)', fontSize: 'var(--text-xs)', color: 'var(--color-neutral-500)', lineHeight: 1.5 }}>
+                    Select Folder only lists folders, so a folder of loose files looks empty —
+                    open it and click Select/Upload anyway, or use Select Files to pick the files directly.
                   </div>
                 </div>
 
