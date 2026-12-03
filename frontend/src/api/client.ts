@@ -138,6 +138,10 @@ export const removeFromFolder = (folderId: number, docIds: string[]) =>
 export const getSourceParties = (productionId: number) =>
   request<{ source_parties: string[]; undesignated: number }>(`/api/documents/source-parties?production_id=${productionId}`);
 
+/** Distinct metadata field names (load-file columns) in a production. */
+export const getMetadataKeys = (productionId: number) =>
+  request<string[]>(`/api/documents/metadata-keys?production_id=${productionId}`);
+
 export const designateSources = (productionId: number, sourceType: 'collection' | 'received', sourceParty?: string) =>
   request<{ updated: number }>(`/api/productions/${productionId}/source-designation`, json({
     source_type: sourceType,

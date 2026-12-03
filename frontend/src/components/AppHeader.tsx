@@ -147,7 +147,7 @@ export default function AppHeader({
         </div>
       )}
 
-      {onSearch && <Omnibox onSearch={onSearch} initialQuery={initialQuery} onAsk={onAsk} />}
+      {onSearch && <Omnibox onSearch={onSearch} initialQuery={initialQuery} onAsk={onAsk} productionId={production?.id} />}
 
       <div className="cb-actions">
         {onOpenReview && (
