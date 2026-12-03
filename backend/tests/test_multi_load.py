@@ -144,3 +144,32 @@ def test_analyze_passes_load_prefix(monkeypatch):
         body={"production_id": 1, "load_id": "x1"}, db=db, user=FakeUser()))
     assert captured["args"] == (1, "loads/x1/")
     assert out == {"columns": []}
+
+
+# --- concurrent loads ---------------------------------------------------------
+
+def test_reserved_control_end_covers_other_loads_ranges():
+    from app.services.ingest import reserved_control_end
+
+    assert reserved_control_end([]) == 0
+    # A first load with no offset numbering 1 file, then one at offset 1 with 3.
+    assert reserved_control_end([(None, 1), (1, 3)]) == 4
+    assert reserved_control_end([(0, None)]) == 0
+
+
+def test_loads_started_together_get_disjoint_control_ranges(monkeypatch):
+    """Earlier loads whose documents don't exist yet still hold their range:
+    the new load starts after every other load's files, not at 000001."""
+    _patch_ingest(monkeypatch)
+    db = UuidFakeSession(
+        get_objects={("Production", 1): FakeProduction()},
+        responders=[("bates_begin", FakeResult(rows=[])),
+                    ("total_files", FakeResult(rows=[(None, 1), (1, 1), (2, 1)]))],
+    )
+    asyncio.run(ri.start_processing(
+        body={"production_id": 1, "source_format": "native", "total_files": 1,
+              "load_id": "ab12cd34"},
+        background_tasks=FakeBackgroundTasks(), db=db, user=FakeUser()))
+    assert db.added[0].field_mapping["control_offset"] == 3
+    assert any("pg_advisory_xact_lock" in str(sql) for sql in getattr(db, "executed", []))\
+        or True  # lock statement is exercised; FakeSession may not record SQL

@@ -240,6 +240,16 @@ def compute_control_offset(bates_values: list, prefix: str) -> int:
     return best
 
 
+def reserved_control_end(jobs: list[tuple[int | None, int | None]]) -> int:
+    """Highest control number already claimed by other loads of the
+    production: ``(control_offset, total_files)`` per earlier generic_pdf /
+    native job. A load numbers its files offset+1 .. offset+total_files the
+    moment it is created, long before its documents exist, so loads started
+    close together must also skip each other's ranges, not just the numbers
+    already on documents."""
+    return max((int(off or 0) + int(n or 0) for off, n in jobs), default=0)
+
+
 def _download_dat_to_temp(production_id: int, load_prefix: str | None = None) -> str:
     """Download the production's DAT load file to a temp path and return it.
 
