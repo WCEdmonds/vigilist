@@ -81,7 +81,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     setDesignationError(null);
     try {
       const made = await Promise.all(STANDARD_DESIGNATIONS.map(d =>
-        createTag({ name: d.name, category: 'confidentiality', color: d.color, designation: d.designation })));
+        createTag(productionId, { name: d.name, category: 'confidentiality', color: d.color, designation: d.designation })));
       setCreatedTags(made);
     } catch (e) {
       setDesignationError(e instanceof Error ? e.message : 'Could not create the tags');

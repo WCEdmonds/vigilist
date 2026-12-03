@@ -12,6 +12,8 @@ export interface Tag {
   is_privilege?: boolean;
   /** Confidentiality legend stamped on produced documents carrying this tag. */
   designation?: string | null;
+  /** null: a global default tag; otherwise the matter this custom tag belongs to. */
+  production_id?: number | null;
 }
 
 export interface DocumentTagEntry {

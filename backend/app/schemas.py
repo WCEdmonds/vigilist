@@ -56,6 +56,8 @@ class TagOut(BaseModel):
     keyboard_shortcut: str | None
     is_privilege: bool = False
     designation: str | None = None
+    # None: a global default tag; otherwise the matter this custom tag belongs to.
+    production_id: int | None = None
 
     model_config = {"from_attributes": True}
 
@@ -66,6 +68,9 @@ class TagCreate(BaseModel):
     color: str = "gray"
     keyboard_shortcut: str | None = None
     designation: str | None = Field(None, max_length=100)
+    # The matter the tag belongs to; required by POST /api/tags (checked there
+    # so an old client gets a clear message rather than a bare schema error).
+    production_id: int | None = None
 
 
 class TagPrivilegeUpdate(BaseModel):

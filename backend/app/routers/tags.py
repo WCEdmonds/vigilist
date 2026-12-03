@@ -13,6 +13,7 @@ from app.services import bulk_tagging as bt
 from app.services.audit import log_action
 from app.services.privilege import DISPOSITIONS
 from app.services.sql_arrays import ids_match
+from app.services.tag_scope import CROSS_MATTER_DETAIL, require_tags_fit, tag_fits, tags_visible_in
 from app.schemas import (
     ApplyTagsRequest,
     BulkTagByQueryRequest,
@@ -29,10 +30,20 @@ router = APIRouter(prefix="/api", tags=["tags"])
 @router.get("/tags", response_model=list[TagOut])
 async def list_tags(
     category: str | None = None,
+    production_id: int | None = None,
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    query = select(Tag).order_by(Tag.category, Tag.name)
+    """Global tags plus custom tags of one matter (production_id), or of every
+    matter the user can open. Another matter's custom tags are never listed."""
+    accessible = await get_accessible_production_ids(db, user)
+    if production_id is not None:
+        if production_id not in accessible:
+            raise HTTPException(status_code=403, detail="Access denied")
+        scope = [production_id]
+    else:
+        scope = accessible
+    query = select(Tag).where(tags_visible_in(scope)).order_by(Tag.category, Tag.name)
     if category:
         query = query.where(Tag.category == category)
     result = await db.execute(query)
@@ -43,10 +54,25 @@ async def list_tags(
 async def create_tag(
     body: TagCreate,
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
+    """A new tag belongs to one matter. Global tags are the curated defaults
+    seeded by migrations, so they are not created here."""
+    if body.production_id is None:
+        raise HTTPException(status_code=422,
+                            detail="production_id is required: new tags belong to a matter")
+    accessible = await get_accessible_production_ids(db, user)
+    if body.production_id not in accessible:
+        raise HTTPException(status_code=403, detail="Access denied")
+    role = await get_user_role_for_production(db, user, body.production_id)
+    if role == "readonly":
+        raise HTTPException(status_code=403, detail="Read-only access")
     tag = Tag(**body.model_dump())
     db.add(tag)
+    await db.flush()
+    await log_action(db, user, "tag_created", "tag", str(tag.id),
+                     production_id=body.production_id,
+                     details={"name": tag.name, "category": tag.category})
     await db.commit()
     await db.refresh(tag)
     return tag
@@ -130,6 +156,8 @@ async def apply_tags(
     if role == "readonly":
         raise HTTPException(status_code=403, detail="Read-only access")
 
+    await require_tags_fit(db, body.tag_ids, {doc.production_id})
+
     if body.family and doc.family_id:
         await _apply_to_family(db, user, doc, body.tag_ids)
         await db.commit()
@@ -177,8 +205,8 @@ async def _apply_to_family(db, user, doc, tag_ids):
         tag = await db.get(Tag, tag_id)
         if not tag:
             raise HTTPException(status_code=404, detail="Tag not found")
-        if tag.production_id is not None and tag.production_id != doc.production_id:
-            raise HTTPException(status_code=422, detail="Tag belongs to a different production")
+        if not tag_fits(tag, {doc.production_id}):
+            raise HTTPException(status_code=422, detail=CROSS_MATTER_DETAIL)
         already = await bt.already_tagged_ids(db, tag_id, ids)
         conflicts, _ = await bt.conflicting_tags(db, tag, ids)
         plan = bt.plan_tagging(ids, already, conflicts, "switch")
@@ -264,6 +292,7 @@ async def bulk_tag(
         role = await get_user_role_for_production(db, user, docs[0].production_id)
         if role == "readonly":
             raise HTTPException(status_code=403, detail="Read-only access")
+    await require_tags_fit(db, body.tag_ids, {d.production_id for d in docs})
     count = 0
     for doc_id in body.doc_ids:
         for tag_id in body.tag_ids:
@@ -330,8 +359,8 @@ async def bulk_tag_by_query(
             detail=f"More than {bt.MAX_BULK_DOCS:,} documents — narrow the search")
 
     productions = set(targets.values())
-    if tag.production_id is not None and productions - {tag.production_id}:
-        raise HTTPException(status_code=422, detail="Tag belongs to a different production")
+    if not tag_fits(tag, productions):
+        raise HTTPException(status_code=422, detail=CROSS_MATTER_DETAIL)
     required = "manager" if override else "reviewer"
     for pid in sorted(productions):
         role = await get_user_role_for_production(db, user, pid)

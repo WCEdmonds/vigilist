@@ -4,6 +4,8 @@ import type { DocumentTagEntry, Tag } from '../types';
 
 interface Props {
   docId: string;
+  /** The document's matter: only global tags and this matter's own are offered. */
+  productionId: number;
   tags: DocumentTagEntry[];
   onTagsChanged: (tags: DocumentTagEntry[]) => void;
   onAutoAdvance?: () => void;
@@ -16,7 +18,7 @@ const COLOR_MAP: Record<string, string> = {
   purple: 'badge-purple', gray: 'badge-gray', blue: 'badge-blue',
 };
 
-export default function TagBar({ docId, tags, onTagsChanged, onAutoAdvance, familySize = 1 }: Props) {
+export default function TagBar({ docId, productionId, tags, onTagsChanged, onAutoAdvance, familySize = 1 }: Props) {
   const [allTags, setAllTags] = useState<Tag[]>([]);
   // Tags code the whole family unless the reviewer opts out — and the
   // opt-out covers only the document it was chosen on.
@@ -27,7 +29,7 @@ export default function TagBar({ docId, tags, onTagsChanged, onAutoAdvance, fami
   const [flashClass, setFlashClass] = useState('');
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { getTags().then(setAllTags); }, []);
+  useEffect(() => { getTags(productionId).then(setAllTags); }, [productionId]);
 
   // Close dropdown on outside click
   useEffect(() => {

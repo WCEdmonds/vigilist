@@ -21,6 +21,7 @@ from app.models import (
 from app.routers.auth import get_current_user
 from app.schemas import QCDecisionCreate, QCDecisionOut, QCSampleRequest
 from app.services.audit import log_action
+from app.services.tag_scope import CROSS_MATTER_DETAIL, tag_fits
 
 router = APIRouter(prefix="/api/qc", tags=["qc"])
 
@@ -216,6 +217,14 @@ async def record_qc_decision(
     # Apply new tags if overturning
     new_tags_snapshot = None
     if body.decision == "overturn" and body.new_tag_ids is not None:
+        # Check before anything is deleted: another matter's custom tag
+        # cannot land on this document.
+        doc = await db.get(Document, bd.document_id)
+        for tag_id in body.new_tag_ids:
+            tag = await db.get(Tag, tag_id)
+            if tag and doc and not tag_fits(tag, {doc.production_id}):
+                raise HTTPException(status_code=422, detail=CROSS_MATTER_DETAIL)
+
         # Delete existing tags for the document
         await db.execute(
             delete(DocumentTag).where(DocumentTag.document_id == bd.document_id)

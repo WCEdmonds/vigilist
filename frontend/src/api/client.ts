@@ -306,11 +306,16 @@ export async function searchDocuments(
 
 // ── Tags ──
 
-export const getTags = (category?: string) =>
-  request<Tag[]>(`/api/tags${category ? `?category=${category}` : ''}`);
+// Global tags plus the custom tags of this matter only.
+export const getTags = (productionId: number, category?: string) => {
+  const params = new URLSearchParams({ production_id: String(productionId) });
+  if (category) params.set('category', category);
+  return request<Tag[]>(`/api/tags?${params}`);
+};
 
-export const createTag = (data: { name: string; category: string; color?: string; keyboard_shortcut?: string; designation?: string }) =>
-  request<Tag>('/api/tags', json(data));
+// New tags belong to the matter they are made in.
+export const createTag = (productionId: number, data: { name: string; category: string; color?: string; keyboard_shortcut?: string; designation?: string }) =>
+  request<Tag>('/api/tags', json({ ...data, production_id: productionId }));
 
 
 // family: code the parent email and its attachments together.
