@@ -261,13 +261,40 @@ def explode(handle, prefix: str, put, *, workers: int = EXPLODE_UPLOAD_WORKERS,
 MBOX_EXTS = {".mbox"}
 
 
+def is_apple_mbox(path: str) -> bool:
+    """Apple Mail exports a mailbox as a ``Name.mbox/`` folder holding the
+    messages in a file named plain ``mbox``."""
+    parts = path.replace("\\", "/").split("/")
+    return (len(parts) >= 2 and parts[-1] == "mbox"
+            and os.path.splitext(parts[-2])[1].lower() in MBOX_EXTS)
+
+
+_APPLE_MBOX_SIDECARS = {"table_of_contents", "info.plist"}
+
+
+def is_apple_mbox_sidecar(path: str) -> bool:
+    """Apple Mail's index files beside ``Name.mbox/mbox``."""
+    parts = path.replace("\\", "/").split("/")
+    return (len(parts) >= 2 and parts[-1].lower() in _APPLE_MBOX_SIDECARS
+            and os.path.splitext(parts[-2])[1].lower() in MBOX_EXTS)
+
+
 def is_mbox(storage_path: str) -> bool:
-    return os.path.splitext(storage_path)[1].lower() in MBOX_EXTS
+    return (os.path.splitext(storage_path)[1].lower() in MBOX_EXTS
+            or is_apple_mbox(storage_path))
 
 
 def mbox_folder_path(storage_path: str) -> str:
-    """An mbox has no folders: its messages form one folder named after the file."""
-    return os.path.splitext(os.path.basename(storage_path))[0]
+    """An mbox has no folders: its messages form one folder named after the
+    file (for Apple Mail's layout, the ``Name.mbox`` folder)."""
+    path = storage_path.replace("\\", "/")
+    if is_apple_mbox(path):
+        path = path.rsplit("/", 1)[0]
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def no_messages_line(name: str) -> str:
+    return f"{name}: no email messages found; is this an mbox file?"
 
 
 def explode_mbox(local_path: str, storage_path: str, prefix: str, put, *,
@@ -280,21 +307,33 @@ def explode_mbox(local_path: str, storage_path: str, prefix: str, put, *,
     so memory stays flat whatever the file size."""
     import mailbox
 
-    from app.services.email_parse import _parse_eml_bytes
+    from app.services.email_parse import _parse_eml_bytes, mbox_leading_message
 
     builder = SurveyBuilder(storage_path)
     path = mbox_folder_path(storage_path)
     f = builder.folder(0, path)
-    up = _Uploader(put, workers, retry_sleep)
     positions: dict[str, dict] = {}
     partial = unreadable = 0
     box = mailbox.mbox(local_path, create=False)
+    leading = mbox_leading_message(local_path)
+    keys = box.keys()
+    if leading is None and not keys:
+        box.close()
+        raise PermanentSurveyFailure(no_messages_line(os.path.basename(storage_path)))
+
+    def raws():
+        if leading is not None:
+            yield lambda: leading
+        for key in keys:
+            yield lambda key=key: box.get_bytes(key)
+
+    up = _Uploader(put, workers, retry_sleep)
     try:
-        for pos, key in enumerate(box.keys()):
+        for pos, read in enumerate(raws()):
             if progress is not None:
                 progress.bump()
             try:
-                raw = box.get_bytes(key)
+                raw = read()
             except Exception as e:
                 builder.add(f, "email", 0)
                 positions[str(pos)] = {"kind": "email", "ok": False,

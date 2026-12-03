@@ -16,6 +16,7 @@ import glob
 import logging
 import mailbox
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -342,6 +343,30 @@ def _explode_pst(data: bytes) -> list[ParsedMessage]:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# Leading text larger than this before the first "From " line is not treated
+# as a message (it is not a mail header block).
+_MBOX_LEADING_MAX_BYTES = 64 * 1024 * 1024
+
+
+def mbox_leading_message(path: str) -> bytes | None:
+    """Bytes before an mbox's first ``From `` separator line, when they look
+    like a message (a renamed .eml, or an export whose first message lacks
+    its separator). ``mailbox.mbox`` skips them silently."""
+    out = bytearray()
+    with open(path, "rb") as fh:
+        for line in fh:
+            if line.startswith(b"From "):
+                break
+            out += line
+            if len(out) > _MBOX_LEADING_MAX_BYTES:
+                return None
+    data = bytes(out).strip()
+    # A header block: the first line is "Name: value".
+    if not data or not re.match(rb"[!-9;-~]+:", data):
+        return None
+    return bytes(out)
+
+
 def _explode_mbox(data: bytes) -> list[ParsedMessage]:
     """Explode an mbox container via the stdlib `mailbox` module.
 
@@ -358,6 +383,12 @@ def _explode_mbox(data: bytes) -> list[ParsedMessage]:
         box = mailbox.mbox(mbox_path)
         try:
             messages: list[ParsedMessage] = []
+            leading = mbox_leading_message(mbox_path)
+            if leading is not None:
+                try:
+                    messages.append(_parse_eml_bytes(leading))
+                except Exception:
+                    logger.exception("Failed to parse the mbox's leading message")
             for key in box.keys():
                 try:
                     messages.append(_parse_eml_bytes(box.get_bytes(key)))

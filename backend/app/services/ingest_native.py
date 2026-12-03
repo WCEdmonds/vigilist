@@ -26,7 +26,8 @@ from app.services.email_parse import (
     expand_email,
 )
 from app.services.extractors import extract, extract_attachment
-from app.services.large_ingest import is_large_container
+from app.services.large_ingest import LARGE_CONTAINER_EXTS, is_large_container
+from app.services.pst_explode import is_apple_mbox, is_apple_mbox_sidecar
 from app.services.metadata_normalize import normalize_date
 from app.services.storage import get_download_bytes, get_size, list_files
 
@@ -61,9 +62,14 @@ def list_native_sources(production_id: int, load_prefix: str | None = None) -> l
     for path in all_files:
         relative_path = path[len(prefix):] if path.startswith(prefix) else path
         filename = os.path.basename(relative_path)
+        if is_apple_mbox_sidecar(relative_path):
+            continue  # Apple Mail's index files beside the messages, not evidence
+        if is_apple_mbox(relative_path):
+            # Apple Mail's "Name.mbox/mbox": load it as the mbox it is.
+            filename = os.path.basename(os.path.dirname(relative_path))
         # Only mailbox containers need a size (large-container routing); a
         # metadata lookup per loose file would be wasted round trips.
-        size = get_size(path) if os.path.splitext(filename)[1].lower() in _PST_EXTS else 0
+        size = get_size(path) if os.path.splitext(filename)[1].lower() in LARGE_CONTAINER_EXTS else 0
         items.append(
             {
                 "storage_path": path,
