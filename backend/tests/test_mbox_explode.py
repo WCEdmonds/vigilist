@@ -144,3 +144,80 @@ def test_large_mbox_threshold_is_lower_than_pst(monkeypatch):
     assert not large_ingest.is_large_container(small)
     assert not large_ingest.is_large_container(pst_mid)
     assert not large_ingest.is_large_container({"filename": "x.zip", "size": 5_000_000_000})
+
+
+# --- edge cases ---------------------------------------------------------------
+
+
+def test_upload_listing_sizes_mbox_files_so_they_route_to_the_large_path(monkeypatch):
+    """The listing must look up an mbox's size, or every mbox looks like 0 bytes."""
+    from app.services import ingest_native
+
+    paths = ["productions/1/raw/L/big.mbox", "productions/1/raw/L/memo.pdf",
+             "productions/1/raw/L/Inbox.mbox/mbox",
+             "productions/1/raw/L/Inbox.mbox/table_of_contents",
+             "productions/1/raw/L/Inbox.mbox/Info.plist"]
+    sized = []
+    monkeypatch.setattr(ingest_native, "list_files", lambda prefix: paths)
+    monkeypatch.setattr(ingest_native, "get_size", lambda p: sized.append(p) or 2_000_000_000)
+    monkeypatch.setattr(settings, "large_mbox_bytes", 250_000_000)
+    items = ingest_native.list_native_sources(1, "L/")
+    by_path = {it["storage_path"]: it for it in items}
+    assert sorted(sized) == ["productions/1/raw/L/Inbox.mbox/mbox", "productions/1/raw/L/big.mbox"]
+    assert large_ingest.is_large_container(by_path["productions/1/raw/L/big.mbox"])
+    apple = by_path["productions/1/raw/L/Inbox.mbox/mbox"]
+    assert apple["filename"] == "Inbox.mbox" and large_ingest.is_large_container(apple)
+    assert not any("table_of_contents" in p or "Info.plist" in p for p in by_path)
+
+
+def test_apple_mail_layout_is_an_mbox_named_after_its_folder():
+    assert pst_explode.is_mbox("productions/1/raw/L/Inbox.mbox/mbox")
+    assert pst_explode.mbox_folder_path("productions/1/raw/L/Inbox.mbox/mbox") == "Inbox"
+    assert not pst_explode.is_mbox("productions/1/raw/L/notes/mbox")
+    assert not pst_explode.is_mbox("productions/1/raw/L/acme.pst")
+
+
+def test_windows_line_endings(tmp_path):
+    path = tmp_path / "a.mbox"
+    path.write_bytes(b"From a@x Mon Jan 1 00:00:00 2024\r\nSubject: one\r\n\r\nbody\r\n\r\n"
+                     b"From b@x Mon Jan 1 00:00:00 2024\r\nSubject: two\r\n\r\nbody2\r\n")
+    store, survey = _explode(str(path))
+    assert survey.folders[0].counts["email"] == 2
+    assert json.loads(store[pst_explode.item_object(PREFIX, 0, 1)])["parsed"]["subject"] == "two"
+
+
+def test_a_first_message_without_a_separator_is_kept_not_dropped(tmp_path):
+    path = tmp_path / "a.mbox"
+    path.write_bytes(b"Subject: first\nFrom: a@x\n\nhello\n\n"
+                     b"From b@x Mon Jan 1 00:00:00 2024\nSubject: second\n\nb\n")
+    store, survey = _explode(str(path))
+    assert survey.folders[0].counts["email"] == 2
+    subjects = [json.loads(store[pst_explode.item_object(PREFIX, 0, i)])["parsed"]["subject"]
+                for i in range(2)]
+    assert subjects == ["first", "second"]
+
+
+def test_a_renamed_eml_loads_as_one_message(tmp_path):
+    path = tmp_path / "a.mbox"
+    path.write_bytes(b"From: a@x\nSubject: lone\n\nhello\n")
+    _, survey = _explode(str(path))
+    assert survey.folders[0].counts["email"] == 1
+
+
+def test_a_file_with_no_messages_is_refused_with_a_clear_line(tmp_path):
+    import pytest
+
+    for content in (b"", os.urandom(4000), b"\n\n   \n"):
+        path = tmp_path / "a.mbox"
+        path.write_bytes(content)
+        with pytest.raises(pst_explode.PermanentSurveyFailure) as e:
+            _explode(str(path))
+        assert e.value.line == "Acme Inbox.mbox: no email messages found; is this an mbox file?"
+
+
+def test_small_path_also_keeps_a_leading_message():
+    from app.services.email_parse import expand_email
+
+    msgs = expand_email("x.mbox", b"Subject: first\n\nhello\n\n"
+                                  b"From b@x Mon Jan 1 00:00:00 2024\nSubject: second\n\nb\n")
+    assert [m.subject for m in msgs] == ["first", "second"]
