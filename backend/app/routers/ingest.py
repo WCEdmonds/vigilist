@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["ingest"])
 
+# pg_advisory_xact_lock(class, production_id) key for load creation.
+_LOAD_OFFSET_LOCK = 0x4C4F4144  # "LOAD"
+
 
 @router.post("/ingest/create")
 async def create_production_for_ingest(
@@ -164,9 +167,14 @@ async def start_processing(
     if source_format in ("generic_pdf", "native"):
         # Continue the '{PREFIX} NNNNNN' control sequence across loads so a
         # second load can't collide with the bates unique key and be skipped.
-        from app.services.ingest import compute_control_offset
+        from app.services.ingest import compute_control_offset, reserved_control_end
         from app.services.ingest_pdf import derive_bates_prefix
 
+        # Serialize load creation per production until this job (and so its
+        # reserved range) is committed below: two uploads started together
+        # would otherwise compute the same offset and collide.
+        await db.execute(text("SELECT pg_advisory_xact_lock(:k, :pid)"),
+                         {"k": _LOAD_OFFSET_LOCK, "pid": production.id})
         control_prefix = derive_bates_prefix(production.name)
         bates_rows = (await db.execute(
             select(Document.bates_begin).where(
@@ -175,6 +183,12 @@ async def start_processing(
             )
         )).all()
         offset = compute_control_offset([r[0] for r in bates_rows], control_prefix)
+        claimed = (await db.execute(
+            select(IngestJob.field_mapping["control_offset"].as_integer(), IngestJob.total_files)
+            .where(IngestJob.production_id == production.id,
+                   IngestJob.source_format.in_(("generic_pdf", "native")))
+        )).all()
+        offset = max(offset, reserved_control_end([tuple(r) for r in claimed]))
         if offset:
             field_mapping["control_offset"] = offset
     batch_size = 10 if source_format in ("generic_pdf", "native") else INGEST_BATCH_SIZE
