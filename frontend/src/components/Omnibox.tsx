@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { createSavedSearch, deleteSavedSearch, getSavedSearches } from '../api/client';
+import { createSavedSearch, deleteSavedSearch, getMetadataKeys, getSavedSearches } from '../api/client';
 import { detectSearchMode, type SearchMode } from '../utils/searchMode';
 import { showToast } from './Toast';
+import SearchFiltersPanel from './SearchFiltersPanel';
 import type { EmailScope, SavedSearch, SearchExtras } from '../types';
 
 interface Props {
   onSearch: (query: string, metadata?: Record<string, string>, forceMode?: SearchMode, extras?: SearchExtras) => void;
   initialQuery?: string;
   onAsk?: (question: string) => void;
+  /** Current production; used to suggest metadata field names in Filters. */
+  productionId?: number;
 }
 
 /**
@@ -15,21 +18,22 @@ interface Props {
  * as the user types and shows it as a clickable pill so the choice is
  * visible and overridable — the override applies to the next submit only.
  */
-export default function Omnibox({ onSearch, initialQuery = '', onAsk }: Props) {
+export default function Omnibox({ onSearch, initialQuery = '', onAsk, productionId }: Props) {
   const [query, setQuery] = useState(initialQuery);
   const [modeOverride, setModeOverride] = useState<SearchMode | null>(null);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [menu, setMenu] = useState<'none' | 'saved' | 'filters'>('none');
   const [saveName, setSaveName] = useState<string | null>(null);
   const [metadataFilters, setMetadataFilters] = useState<Record<string, string>>({});
-  const [filterKey, setFilterKey] = useState('');
-  const [filterValue, setFilterValue] = useState('');
   const [emailAddress, setEmailAddress] = useState('');
   const [emailScope, setEmailScope] = useState<EmailScope>('from');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [prevInitialQuery, setPrevInitialQuery] = useState(initialQuery);
+  // Metadata field names, fetched the first time Filters opens per production.
+  const [metadataKeys, setMetadataKeys] = useState<{ productionId: number; keys: string[] } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const filtersBtnRef = useRef<HTMLButtonElement>(null);
 
   if (initialQuery !== prevInitialQuery) {
     setPrevInitialQuery(initialQuery);
@@ -55,7 +59,12 @@ export default function Omnibox({ onSearch, initialQuery = '', onAsk }: Props) {
   useEffect(() => {
     if (menu === 'none') return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setMenu('none'); setSaveName(null); }
+      if (e.key !== 'Escape') return;
+      // Hand focus back to the button that opened the filters panel so
+      // keyboard users are not dropped at the top of the page.
+      if (menu === 'filters') filtersBtnRef.current?.focus();
+      setMenu('none');
+      setSaveName(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -66,14 +75,14 @@ export default function Omnibox({ onSearch, initialQuery = '', onAsk }: Props) {
   const emailActive = emailAddress.trim().length > 0;
   const filterCount = metadataCount + (emailActive ? 1 : 0) + (dateFrom || dateTo ? 1 : 0);
 
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
+  const runSearch = (metadata: Record<string, string>) => {
+    const metaCount = Object.keys(metadata).length;
     const extras: SearchExtras = {};
     if (emailActive) extras.email = { address: emailAddress.trim(), scope: emailScope };
     if (dateFrom) extras.dateFrom = dateFrom;
     if (dateTo) extras.dateTo = dateTo;
     const hasExtras = !!(extras.email || extras.dateFrom || extras.dateTo);
-    if (!query.trim() && !hasExtras) return;
+    if (!query.trim() && !hasExtras && metaCount === 0) { setMenu('none'); return; }
     if (dateFrom && dateTo && dateFrom > dateTo) {
       showToast('The "from" date is after the "to" date', 'error');
       return;
@@ -81,9 +90,33 @@ export default function Omnibox({ onSearch, initialQuery = '', onAsk }: Props) {
     setMenu('none');
     // Email/date filters always run full-text server-side; say so up front so
     // the results header and bulk selection agree with what the server did.
-    onSearch(query.trim(), metadataCount > 0 ? metadataFilters : undefined,
-      hasExtras ? 'fulltext' : mode, hasExtras ? extras : undefined);
+    // A filters-only search (no query text) is a full-text listing too.
+    onSearch(query.trim(), metaCount > 0 ? metadata : undefined,
+      hasExtras || !query.trim() ? 'fulltext' : mode, hasExtras ? extras : undefined);
     setModeOverride(null);
+  };
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    runSearch(metadataFilters);
+  };
+
+  const toggleFilters = () => {
+    if (menu === 'filters') { setMenu('none'); return; }
+    setMenu('filters');
+    if (productionId != null && metadataKeys?.productionId !== productionId) {
+      const pid = productionId;
+      getMetadataKeys(pid)
+        .then(keys => setMetadataKeys({ productionId: pid, keys }))
+        .catch(() => {}); // suggestions only; the field stays free-text
+    }
+  };
+
+  const clearFilters = () => {
+    setEmailAddress('');
+    setDateFrom('');
+    setDateTo('');
+    setMetadataFilters({});
   };
 
   const handleSave = async () => {
@@ -131,9 +164,12 @@ export default function Omnibox({ onSearch, initialQuery = '', onAsk }: Props) {
         )}
         <button
           type="button"
+          ref={filtersBtnRef}
           className={`omnibox-tool ${filterCount > 0 ? 'is-active' : ''}`}
-          onClick={() => setMenu(menu === 'filters' ? 'none' : 'filters')}
-          title="Metadata filters"
+          onClick={toggleFilters}
+          aria-expanded={menu === 'filters'}
+          aria-controls="omnibox-filters"
+          title="Filter by date, email address or metadata"
         >
           Filters{filterCount > 0 ? ` (${filterCount})` : ''}
         </button>
@@ -207,77 +243,22 @@ export default function Omnibox({ onSearch, initialQuery = '', onAsk }: Props) {
       )}
 
       {menu === 'filters' && (
-        <div className="dropdown omnibox-menu">
-          <form className="omnibox-save-row" onSubmit={submit} style={{ flexWrap: 'wrap' }}>
-            <input
-              className="input input-sm"
-              placeholder="Email address or @domain"
-              value={emailAddress}
-              onChange={e => setEmailAddress(e.target.value)}
-              aria-label="Email address filter"
-              style={{ flex: '1 1 180px' }}
-            />
-            <div role="group" aria-label="Match the address in" style={{ display: 'flex', gap: 4 }}>
-              <button
-                type="button"
-                className={`btn btn-xs ${emailScope === 'from' ? 'btn-primary' : 'btn-secondary'}`}
-                aria-pressed={emailScope === 'from'}
-                onClick={() => setEmailScope('from')}
-              >Sender only</button>
-              <button
-                type="button"
-                className={`btn btn-xs ${emailScope === 'any' ? 'btn-primary' : 'btn-secondary'}`}
-                aria-pressed={emailScope === 'any'}
-                onClick={() => setEmailScope('any')}
-              >Any participant</button>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: '1 1 100%' }}>
-              <label style={{ fontSize: 'var(--text-xs)' }} htmlFor="omnibox-date-from">From</label>
-              <input id="omnibox-date-from" type="date" className="input input-sm"
-                value={dateFrom} onChange={e => setDateFrom(e.target.value)} />
-              <label style={{ fontSize: 'var(--text-xs)' }} htmlFor="omnibox-date-to">To</label>
-              <input id="omnibox-date-to" type="date" className="input input-sm"
-                value={dateTo} onChange={e => setDateTo(e.target.value)} />
-            </div>
-            {(emailActive || dateFrom || dateTo) && (
-              <button type="button" className="btn btn-ghost btn-xs"
-                onClick={() => { setEmailAddress(''); setDateFrom(''); setDateTo(''); }}>
-                Clear
-              </button>
-            )}
-            <button type="submit" className="btn btn-primary btn-xs">Search</button>
-          </form>
-          {Object.entries(metadataFilters).map(([k, v]) => (
-            <div key={k} className="dropdown-item omnibox-saved-item">
-              <span className="omnibox-saved-text">{k}: {v}</span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-xs"
-                aria-label={`Remove filter ${k}`}
-                onClick={() => {
-                  const next = { ...metadataFilters };
-                  delete next[k];
-                  setMetadataFilters(next);
-                }}
-              >×</button>
-            </div>
-          ))}
-          <form
-            className="omnibox-save-row"
-            onSubmit={e => {
-              e.preventDefault();
-              if (filterKey.trim() && filterValue.trim()) {
-                setMetadataFilters({ ...metadataFilters, [filterKey.trim()]: filterValue.trim() });
-                setFilterKey('');
-                setFilterValue('');
-              }
-            }}
-          >
-            <input className="input input-sm" placeholder="Field" value={filterKey} onChange={e => setFilterKey(e.target.value)} aria-label="Filter field name" />
-            <input className="input input-sm" placeholder="Value" value={filterValue} onChange={e => setFilterValue(e.target.value)} aria-label="Filter value" />
-            <button type="submit" className="btn btn-secondary btn-xs">Add</button>
-          </form>
-        </div>
+        <SearchFiltersPanel
+          id="omnibox-filters"
+          emailAddress={emailAddress}
+          onEmailAddressChange={setEmailAddress}
+          emailScope={emailScope}
+          onEmailScopeChange={setEmailScope}
+          dateFrom={dateFrom}
+          onDateFromChange={setDateFrom}
+          dateTo={dateTo}
+          onDateToChange={setDateTo}
+          metadataFilters={metadataFilters}
+          onMetadataFiltersChange={setMetadataFilters}
+          metadataKeys={metadataKeys && metadataKeys.productionId === productionId ? metadataKeys.keys : []}
+          onApply={runSearch}
+          onClearAll={clearFilters}
+        />
       )}
     </div>
   );

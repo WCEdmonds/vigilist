@@ -1077,6 +1077,10 @@ button.filter-chip .remove,
   right: 0;
   max-height: 320px;
   overflow-y: auto;
+  /* The omnibox sits in the dark command bar, whose parchment text color
+     would otherwise inherit into this white panel and vanish (this is
+     what hid the old filter panel's From/To labels). */
+  color: var(--color-ink);
 }
 
 .omnibox-save-row {
@@ -1115,6 +1119,227 @@ button.filter-chip .remove,
 .omnibox-empty {
   color: var(--color-neutral-400);
   cursor: default;
+}
+
+/* ── Omnibox filters panel ──
+   Three labelled sections over a pinned Apply/Clear footer. The body
+   scrolls; the footer stays reachable however tall the panel gets. */
+
+.omnibox-menu.sf-panel {
+  right: auto;
+  width: max(100%, min(460px, calc(100vw - 2 * var(--space-4))));
+  max-height: min(600px, calc(100vh - var(--cb-height) - var(--space-6)));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sf-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+
+.sf-section {
+  padding: var(--space-4) var(--space-4) var(--space-4);
+}
+.sf-section + .sf-section {
+  border-top: 1px solid var(--color-neutral-100);
+}
+
+.sf-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+}
+
+.sf-title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  color: var(--color-ink);
+}
+
+.sf-clear {
+  border: none;
+  background: none;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  color: var(--color-stamp);
+  cursor: pointer;
+}
+.sf-clear:hover {
+  text-decoration: underline;
+}
+
+.sf-hint {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--color-neutral-500);
+  max-width: 60ch;
+}
+
+.sf-note {
+  margin: var(--space-1-5) 0 0;
+  font-size: var(--text-xs);
+  color: var(--color-neutral-500);
+}
+
+.sf-error {
+  margin: var(--space-1-5) 0 0;
+  font-size: var(--text-xs);
+  color: var(--color-danger-600);
+}
+.sf-panel .input[aria-invalid='true'] {
+  border-color: var(--color-danger-500);
+}
+
+.sf-date-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-3);
+}
+
+/* Sender / Any participant: a two-way segmented switch built on real
+   radio inputs, so arrow keys and screen readers work for free. */
+.sf-scope {
+  display: inline-flex;
+  margin-top: var(--space-2);
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--color-neutral-100);
+  box-shadow: inset 0 0 0 1px rgba(20, 24, 29, 0.06);
+}
+.sf-seg {
+  position: relative;
+  cursor: pointer;
+}
+.sf-seg input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.sf-seg span {
+  display: block;
+  padding: 3px var(--space-3);
+  border-radius: calc(var(--radius-md) - 2px);
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+  color: var(--color-neutral-500);
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+.sf-seg:hover span {
+  color: var(--color-ink);
+}
+.sf-seg input:checked + span {
+  background: var(--color-card);
+  color: var(--color-ink);
+  box-shadow: var(--shadow-sm);
+}
+.sf-seg input:focus-visible + span {
+  box-shadow: var(--shadow-ring);
+}
+
+/* Added metadata filters read as marked passages: the record's
+   highlighter fill, field name set apart from the matched value. */
+.sf-chips {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+.sf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: 2px 2px 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-marker-soft);
+  box-shadow: inset 0 -2px 0 var(--color-marker-deep);
+  font-size: var(--text-xs);
+  color: var(--color-ink);
+}
+.sf-chip-key {
+  font-weight: var(--font-semibold);
+  white-space: nowrap;
+}
+.sf-chip-key::after {
+  content: ' contains';
+  font-weight: var(--font-normal);
+  color: var(--color-neutral-600);
+}
+.sf-chip-val {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-chip-x {
+  border: none;
+  background: transparent;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  line-height: 1;
+  color: var(--color-neutral-600);
+  cursor: pointer;
+}
+.sf-chip-x:hover {
+  background: rgba(20, 24, 29, 0.08);
+  color: var(--color-ink);
+}
+.sf-chip-x:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-ring);
+}
+
+.sf-meta-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: var(--space-2);
+  align-items: end;
+}
+
+.sf-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4) var(--space-2) var(--space-1); /* ghost "Clear all" text lines up with section content */
+  border-top: 1px solid var(--color-neutral-200);
+  background: var(--color-neutral-50);
+  flex-shrink: 0;
+}
+
+/* On narrow screens the omnibox starts well right of the viewport edge, so
+   pin the panel to the viewport under the command bar instead. */
+@media (max-width: 720px) {
+  .omnibox-menu.sf-panel {
+    position: fixed;
+    top: calc(var(--cb-height) + var(--space-1));
+    left: var(--space-4);
+    right: var(--space-4);
+    width: auto;
+  }
+}
+
+@media (max-width: 520px) {
+  .sf-meta-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .sf-meta-field {
+    grid-column: 1 / -1;
+  }
 }
 
 /* ── Command Bar (Phase 1 header) ── */
