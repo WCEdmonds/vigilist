@@ -35,7 +35,8 @@ class NoCriteriaError(ValueError):
 async def resolve_query_docs(
     db, query: BulkTagQuery, accessible_production_ids: list[int]
 ) -> dict[UUID, int]:
-    """Every document the equivalent /api/search would return (unpaged),
+    """Every document the equivalent /api/search (or, with tag_id or
+    whole_production, the browse list GET /api/documents) would return (unpaged),
     capped at MAX_BULK_DOCS + 1 so the caller can detect overflow. An
     entity filter outside the caller's scope is a 404, never ignored."""
     await require_entity_in_scope(db, query.entity_id, accessible_production_ids)
@@ -54,8 +55,11 @@ async def resolve_query_docs(
         tz=query.tz,
         folder_id=query.folder_id,
         entity_id=query.entity_id,
+        tag_id=query.tag_id,
     )
-    if not has_criteria:
+    # whole_production is the browse list's "every document in this matter";
+    # it needs the matter to be named, or it would mean every matter.
+    if not has_criteria and not (query.whole_production and query.production_id is not None):
         raise NoCriteriaError
     rows = (await db.execute(
         select(Document.id, Document.production_id)

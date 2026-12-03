@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Document, EntityMention, FolderDocument
+from app.models import Document, DocumentTag, EntityMention, FolderDocument
 
 
 # Characters allowed inside a tsquery lexeme. Everything else (quotes,
@@ -212,6 +212,7 @@ def build_search_conditions(
     tz: str | None = None,
     folder_id: int | None = None,
     entity_id: UUID | None = None,
+    tag_id: int | None = None,
     match_any: bool = False,
 ) -> tuple[list, object | None, bool]:
     """WHERE clauses for a search. Shared by /api/search and bulk
@@ -230,7 +231,8 @@ def build_search_conditions(
     has_criteria = bool(tsquery_str or metadata_filters or file_type
                         or source_party or source_type or email
                         or date_from is not None or date_to is not None
-                        or folder_id is not None or entity_id is not None)
+                        or folder_id is not None or entity_id is not None
+                        or tag_id is not None)
 
     conditions = []
     tsquery = None
@@ -277,6 +279,10 @@ def build_search_conditions(
             select(FolderDocument.document_id).where(FolderDocument.folder_id == folder_id)))
     if entity_id is not None:
         conditions.append(mentions_entity(entity_id))
+    if tag_id is not None:
+        # The browse list's tag filter (GET /api/documents?tag_id=).
+        conditions.append(Document.id.in_(
+            select(DocumentTag.document_id).where(DocumentTag.tag_id == tag_id)))
 
     return conditions, tsquery, has_criteria
 

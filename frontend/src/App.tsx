@@ -75,9 +75,12 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   const [hasSearched, setHasSearched] = useState(!!initialUrl.q);
   const [lastSearchMode, setLastSearchMode] = useState<SearchMode>('fulltext');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  // "Select all N matching": the selection becomes the search itself, so a
-  // bulk action reaches every hit, not just the page on screen.
-  const [allMatching, setAllMatching] = useState(false);
+  // "Select all N matching": the selection becomes the search (or the browse
+  // list's filters) itself, so a bulk action reaches every hit, not just the
+  // page on screen. Holds the selection scope it was chosen under (see
+  // selectionScope below): once the view's filters change, it lapses on its
+  // own rather than acting on a set the reviewer no longer sees.
+  const [allMatchingScope, setAllMatchingScope] = useState<string | null>(null);
   const [showBulkDialog, setShowBulkDialog] = useState(false);
   const [allTags, setAllTags] = useState<Tag[]>([]);
   const [showBulkTagPicker, setShowBulkTagPicker] = useState(false);
@@ -242,7 +245,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     setSimilarMode(true);
     setSearchEntityEcho(null);
     setSelectedIds(new Set());
-    setAllMatching(false);
+    setAllMatchingScope(null);
     setLastExtras(undefined);
     setLastMetadata(undefined);
     setLastSearchMode('semantic');
@@ -260,7 +263,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     setHasSearched(true);
     setSimilarMode(false);
     setSelectedIds(new Set());
-    setAllMatching(false);
+    setAllMatchingScope(null);
     setLastMetadata(metadata);
     setLastExtras(extras);
     setBatesHits([]);
@@ -350,13 +353,13 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     setSearchResults([]);
     setBatesHits([]);
     setSelectedIds(new Set());
-    setAllMatching(false);
+    setAllMatchingScope(null);
     setLastExtras(undefined);
     loadDocuments();
   };
 
   const toggleSelect = useCallback((id: string) => {
-    setAllMatching(false);
+    setAllMatchingScope(null);
     setSelectedIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -479,7 +482,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     setSearchResults([]);
     setBatesHits([]);
     setSelectedIds(new Set());
-    setAllMatching(false);
+    setAllMatchingScope(null);
     setLastExtras(undefined);
     setDocPage(1);
     setFilterEntity({ id: entityId, name, total: documentCount });
@@ -599,7 +602,37 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     || (filterEntity !== null && !similarMode);
   const pageAllSelected = hasSearched && searchResults.length > 0
     && searchResults.every(r => selectedIds.has(r.id));
-  const bulkTarget: BulkTarget = allMatching
+  // The browse list narrowed by any filter or the Incoming/Outgoing mode.
+  const listFiltered = filterTagId !== null || !!filterFileType || !!filterSourceParty
+    || !!sourceTypeParam || filterFolderId !== null || filterEntity !== null;
+  const listPageAllSelected = !hasSearched && displayDocs.length > 0
+    && displayDocs.every(d => selectedIds.has(d.id));
+  // What "all" means right now. Every search change resets the selection in
+  // handleSearch, so one key covers it; the browse list keeps its selection
+  // across filter changes, so its key is the filters themselves (sort and
+  // page size don't change the set).
+  const selectionScope = hasSearched
+    ? 'search'
+    : `list|${filterTagId ?? ''}|${filterFileType}|${filterSourceParty}|${sourceTypeParam ?? ''}|${filterFolderId ?? ''}|${filterEntity?.id ?? ''}`;
+  const allMatching = allMatchingScope !== null && allMatchingScope === selectionScope;
+  const bulkTarget: BulkTarget = allMatching && !hasSearched
+    ? {
+        // The browse list as filtered on screen — the same filters
+        // listDocuments sends, so the server resolves exactly docTotal.
+        kind: 'query',
+        query: {
+          q: '',
+          production_id: production.id,
+          whole_production: true,
+          tag_id: filterTagId,
+          file_type: filterFileType || null,
+          source_party: filterSourceParty || null,
+          source_type: sourceTypeParam ?? null,
+          folder_id: filterFolderId,
+          entity_id: filterEntity?.id ?? null,
+        },
+      }
+    : allMatching
     ? {
         kind: 'query',
         query: {
@@ -654,6 +687,8 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
 
   const searchEntityOk = !filterEntity || similarMode || searchEntityEcho === filterEntity.id;
   const listEntityOk = !filterEntity || listEntityEcho === filterEntity.id;
+  // The entity check for whichever set select-all acts on.
+  const allEntityOk = hasSearched ? searchEntityOk : listEntityOk;
   const ENTITY_UPDATING = 'Updating… refresh in a minute';
 
   // Shown on the browse list and on (non-"similar") search results: the
@@ -666,7 +701,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
         : <>{shown.toLocaleString()} of {filterEntity.total.toLocaleString()} mentioning {filterEntity.name}</>}
       <button type="button" className="remove" aria-label={`Remove filter: mentions ${filterEntity.name}`}
               title="Remove this filter"
-              onClick={() => { setFilterEntity(null); setDocPage(1); setSelectedIds(new Set()); setAllMatching(false); }}>
+              onClick={() => { setFilterEntity(null); setDocPage(1); setSelectedIds(new Set()); setAllMatchingScope(null); }}>
         ✕
       </button>
     </span>
@@ -679,7 +714,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
         className="input input-sm"
         style={{ width: 'auto', minWidth: 120 }}
         value={filterFolderId ?? ''}
-        onChange={e => { setFilterFolderId(e.target.value ? Number(e.target.value) : null); setDocPage(1); setSelectedIds(new Set()); setAllMatching(false); }}
+        onChange={e => { setFilterFolderId(e.target.value ? Number(e.target.value) : null); setDocPage(1); setSelectedIds(new Set()); setAllMatchingScope(null); }}
       >
         <option value="">All folders</option>
         {folders.map(f => (
@@ -694,7 +729,8 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
       )}
     </>
   );
-  const selectedCount = allMatching ? searchTotal : selectedIds.size;
+  const allCount = hasSearched ? searchTotal : docTotal;
+  const selectedCount = allMatching ? allCount : selectedIds.size;
   const totalPages = Math.ceil(docTotal / perPage);
 
   return (
@@ -765,6 +801,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
             productionId={production.id}
             tags={allTags}
             selectedIds={selectedIds}
+            selectionIsAll={allMatching}
             onOpenDoc={setViewDocId}
           />
         )}
@@ -961,7 +998,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                 {allMatching ? (
                   <>
                     <span>All <strong>{searchTotal.toLocaleString()}</strong> matching documents are selected.</span>
-                    <button className="btn btn-ghost btn-xs" onClick={() => { setAllMatching(false); setSelectedIds(new Set()); }}>
+                    <button className="btn btn-ghost btn-xs" onClick={() => { setAllMatchingScope(null); setSelectedIds(new Set()); }}>
                       Clear selection
                     </button>
                   </>
@@ -969,7 +1006,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                   <>
                     <span>All {searchResults.length} on this page are selected.</span>
                     {searchUsedFulltext && searchTotal > searchResults.length && (
-                      <button className="btn btn-ghost btn-xs" onClick={() => setAllMatching(true)}
+                      <button className="btn btn-ghost btn-xs" onClick={() => setAllMatchingScope(selectionScope)}
                               disabled={!searchEntityOk} title={searchEntityOk ? undefined : ENTITY_UPDATING}>
                         Select all {searchTotal.toLocaleString()} matching
                       </button>
@@ -1093,6 +1130,28 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
               </div>
             </div>
 
+            {(allMatching || listPageAllSelected) && (
+              <div className="select-all-banner" role="status">
+                {allMatching ? (
+                  <>
+                    <span>All <strong>{docTotal.toLocaleString()}</strong> documents{listFiltered ? ' in this view' : ''} are selected.</span>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => { setAllMatchingScope(null); setSelectedIds(new Set()); }}>
+                      Clear selection
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span>All <strong>{displayDocs.length.toLocaleString()}</strong> documents on this page are selected.</span>
+                    {docTotal > displayDocs.length && (
+                      <button type="button" className="btn btn-ghost btn-xs" onClick={() => setAllMatchingScope(selectionScope)}
+                              disabled={!listEntityOk} title={listEntityOk ? undefined : ENTITY_UPDATING}>
+                        Select all {docTotal.toLocaleString()} documents{listFiltered ? ' in this view' : ''}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
             {viewMode === 'list' ? (
               <div className="card" style={{ overflowX: 'auto', overflowY: 'hidden' }}>
                 <table className="doc-table">
@@ -1102,11 +1161,17 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                         <div className="checkbox-wrapper">
                           <input
                             type="checkbox"
-                            checked={displayDocs.length > 0 && displayDocs.every(d => selectedIds.has(d.id))}
+                            aria-label={allMatching ? 'Clear selection' : 'Select all on this page'}
+                            checked={allMatching || listPageAllSelected}
                             onChange={() => {
-                              const allSelected = displayDocs.every(d => selectedIds.has(d.id));
-                              if (allSelected) setSelectedIds(new Set());
-                              else setSelectedIds(new Set(displayDocs.map(d => d.id)));
+                              // Ticking selects the page and offers "Select all N"
+                              // in the banner above; unticking clears everything.
+                              if (allMatching || listPageAllSelected) {
+                                setSelectedIds(new Set());
+                                setAllMatchingScope(null);
+                              } else {
+                                setSelectedIds(new Set(displayDocs.map(d => d.id)));
+                              }
                             }}
                           />
                         </div>
@@ -1128,8 +1193,17 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                           <div className="checkbox-wrapper">
                             <input
                               type="checkbox"
-                              checked={selectedIds.has(d.id)}
-                              onChange={() => toggleSelect(d.id)}
+                              checked={allMatching || selectedIds.has(d.id)}
+                              onChange={() => {
+                                // Unticking one row while "all N" is on drops back
+                                // to this page, minus that row (as Gmail does).
+                                if (allMatching) {
+                                  setAllMatchingScope(null);
+                                  setSelectedIds(new Set(displayDocs.filter(x => x.id !== d.id).map(x => x.id)));
+                                } else {
+                                  toggleSelect(d.id);
+                                }
+                              }}
                             />
                           </div>
                         </td>
@@ -1434,10 +1508,10 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
           <button
             className="btn btn-sm btn-secondary"
             onClick={() => { setShowBulkTagPicker(false); setShowFolderDialog(true); }}
-            disabled={allMatching && !searchEntityOk}
-            title={allMatching && !searchEntityOk ? ENTITY_UPDATING : undefined}
+            disabled={allMatching && !allEntityOk}
+            title={allMatching && !allEntityOk ? ENTITY_UPDATING : undefined}
           >
-            {allMatching ? 'Add all matching to folder…' : 'Add to folder…'}
+            {allMatching ? `Add all ${selectedCount.toLocaleString()} to folder…` : 'Add to folder…'}
           </button>
           {activeFolder && !allMatching && (
             <button className="btn btn-sm btn-secondary" onClick={handleRemoveFromFolder}
@@ -1448,14 +1522,14 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
           <button
             className="btn btn-sm btn-primary"
             onClick={() => { setShowBulkTagPicker(false); setShowBulkDialog(true); }}
-            disabled={allMatching && !searchEntityOk}
-            title={allMatching && !searchEntityOk ? ENTITY_UPDATING : undefined}
+            disabled={allMatching && !allEntityOk}
+            title={allMatching && !allEntityOk ? ENTITY_UPDATING : undefined}
           >
-            {allMatching ? 'Tag all matching…' : 'Tag with options…'}
+            {allMatching ? `Tag all ${selectedCount.toLocaleString()}…` : 'Tag with options…'}
           </button>
           <button
             className="btn btn-sm btn-ghost"
-            onClick={() => { setSelectedIds(new Set()); setAllMatching(false); setShowBulkTagPicker(false); setNewTagName(''); }}
+            onClick={() => { setSelectedIds(new Set()); setAllMatchingScope(null); setShowBulkTagPicker(false); setNewTagName(''); }}
           >
             Clear
           </button>
@@ -1471,7 +1545,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
           onAdded={(message) => {
             setShowFolderDialog(false);
             setSelectedIds(new Set());
-            setAllMatching(false);
+            setAllMatchingScope(null);
             showToast(message, 'success');
             refreshAfterFolderChange();
           }}
@@ -1485,7 +1559,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
           onApplied={(message) => {
             setShowBulkDialog(false);
             setSelectedIds(new Set());
-            setAllMatching(false);
+            setAllMatchingScope(null);
             showToast(message, 'success');
             if (hasSearched) handleSearch(searchQuery, lastMetadata, lastSearchMode, lastExtras);
             else loadDocuments(docPage);

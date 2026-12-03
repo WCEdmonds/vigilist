@@ -143,6 +143,49 @@ def test_resolve_query_docs_honours_date_range():
     assert "coalesce(documents.date_sent, documents.date_created) >=" in db.executed[0]
 
 
+# ── browse-list "select all N documents" ──
+
+def test_resolve_query_docs_whole_production_matches_the_matter():
+    """The unfiltered browse list: no text or filters, but whole_production
+    names the matter, so every document in it (and only it) is the target."""
+    db = FakeSession(responders=[("FROM documents", FakeResult(rows=[(A, 7), (B, 7)]))])
+    out = asyncio.run(bt.resolve_query_docs(
+        db, BulkTagQuery(production_id=7, whole_production=True), [7, 8]))
+    assert out == {A: 7, B: 7}
+    sql = db.executed[0]
+    assert "documents.production_id IN" in sql
+    assert "documents.production_id =" in sql
+    assert "LIMIT" in sql
+
+
+def test_resolve_query_docs_whole_production_needs_a_matter():
+    with pytest.raises(bt.NoCriteriaError):
+        asyncio.run(bt.resolve_query_docs(FakeSession(), BulkTagQuery(whole_production=True), [1]))
+
+
+def test_resolve_query_docs_empty_query_without_flag_still_rejected():
+    """A production id alone is not criteria: an empty search must never
+    widen to a whole matter unless the caller asks for it explicitly."""
+    with pytest.raises(bt.NoCriteriaError):
+        asyncio.run(bt.resolve_query_docs(FakeSession(), BulkTagQuery(production_id=7), [7]))
+
+
+def test_resolve_query_docs_honours_list_tag_filter():
+    db = FakeSession(responders=[("FROM documents", FakeResult(rows=[(A, 1)]))])
+    asyncio.run(bt.resolve_query_docs(db, BulkTagQuery(production_id=1, tag_id=42), [1]))
+    sql = db.executed[0]
+    assert "document_tags.document_id" in sql and "document_tags.tag_id" in sql
+
+
+def test_resolve_query_docs_outgoing_view_counts_undesignated_as_ours():
+    """Outgoing mode (source_type=collection) resolves like the list: NULL
+    source_type is ours, only 'received' is excluded."""
+    db = FakeSession(responders=[("FROM documents", FakeResult(rows=[(A, 1)]))])
+    asyncio.run(bt.resolve_query_docs(
+        db, BulkTagQuery(production_id=1, whole_production=True, source_type="collection"), [1]))
+    assert "documents.source_type IS DISTINCT FROM" in db.executed[0]
+
+
 def test_apply_plan_switch_deletes_then_inserts():
     plan = bt.plan_tagging({A, B}, set(), conflicts={B: {9}}, conflict_action="switch")
     db = FakeSession()

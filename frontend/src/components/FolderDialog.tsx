@@ -62,7 +62,7 @@ export default function FolderDialog({ productionId, target, count, folders, onC
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
           <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-neutral-600)' }}>
             {target.kind === 'query'
-              ? `All ${n(count)} documents matching this search`
+              ? `All ${n(count)} matching documents`
               : `${n(count)} selected document${count === 1 ? '' : 's'}`}
             , plus their attachments.
           </div>
