@@ -14,6 +14,8 @@ interface Props {
   setId: number | 'new';
   tags: Tag[];
   selectedIds: Set<string>;
+  /** "Select all N documents" is on: the selection is a query, not these ids. */
+  selectionIsAll?: boolean;
   existingSets: ProductionSetInfo[];
   onOpenDoc: (id: string) => void;
   onClose: () => void;
@@ -54,7 +56,7 @@ const STANDARD_DESIGNATIONS = [
   { name: "Attorneys' Eyes Only", designation: "ATTORNEYS' EYES ONLY", color: 'red' },
 ];
 
-export default function ProductionBuilder({ productionId, setId, tags, selectedIds, existingSets, onOpenDoc, onClose }: Props) {
+export default function ProductionBuilder({ productionId, setId, tags, selectedIds, selectionIsAll, existingSets, onOpenDoc, onClose }: Props) {
   const [set, setSet] = useState<ProductionSetInfo | null>(null);
   const [members, setMembers] = useState<ProductionSetMember[]>([]);
   const [validation, setValidation] = useState<ValidationReport | null>(null);
@@ -358,9 +360,12 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                 onClick={() => addTagId !== '' && handleAdd({ tag_id: addTagId })}>
                 Add tagged
               </button>
-              <button className="btn btn-secondary btn-sm" disabled={busy || selectedIds.size === 0}
+              {/* Adding takes explicit ids, so an "all N" selection can't be
+                  sent as-is: tag them in one go, then use Add tagged. */}
+              <button className="btn btn-secondary btn-sm" disabled={busy || selectedIds.size === 0 || selectionIsAll}
+                title={selectionIsAll ? 'With all documents selected, tag them first (Tag all…), then use Add tagged' : undefined}
                 onClick={() => handleAdd({ document_ids: Array.from(selectedIds) })}>
-                Add {selectedIds.size} selected
+                {selectionIsAll ? 'Add selected (tag first)' : `Add ${selectedIds.size} selected`}
               </button>
             </div>
             <div style={{ display: 'flex', gap: 'var(--space-4)', fontSize: 'var(--text-xs)' }}>

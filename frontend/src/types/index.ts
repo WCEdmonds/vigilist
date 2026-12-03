@@ -814,6 +814,10 @@ export interface BulkTagQuery {
   folder_id?: number | null;
   /** The "Mentions: <entity>" filter: only documents mentioning this person/org. */
   entity_id?: string | null;
+  /** The browse list's tag filter. */
+  tag_id?: number | null;
+  /** Browse list "select all": with no text or filters, every document in production_id. */
+  whole_production?: boolean;
 }
 
 /** A named set of a matter's documents (GET /api/productions/{id}/folders). */

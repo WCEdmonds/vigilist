@@ -7,6 +7,8 @@ interface Props {
   productionId: number;
   tags: Tag[];
   selectedIds: Set<string>;
+  /** "Select all N documents" is on: the selection is a query, not these ids. */
+  selectionIsAll?: boolean;
   onOpenDoc: (id: string) => void;
 }
 
@@ -20,7 +22,7 @@ function statusChip(s: ProductionSetInfo): string {
   return 'Locked';
 }
 
-export default function ProductionSetsPanel({ productionId, tags, selectedIds, onOpenDoc }: Props) {
+export default function ProductionSetsPanel({ productionId, tags, selectedIds, selectionIsAll, onOpenDoc }: Props) {
   const [sets, setSets] = useState<ProductionSetInfo[]>([]);
   const [builderSet, setBuilderSet] = useState<number | 'new' | null>(null);
 
@@ -79,6 +81,7 @@ export default function ProductionSetsPanel({ productionId, tags, selectedIds, o
           setId={builderSet}
           tags={tags}
           selectedIds={selectedIds}
+          selectionIsAll={selectionIsAll}
           existingSets={sets}
           onOpenDoc={onOpenDoc}
           onClose={() => { setBuilderSet(null); refresh(); }}

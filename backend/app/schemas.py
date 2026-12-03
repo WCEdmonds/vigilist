@@ -111,6 +111,12 @@ class BulkTagQuery(BaseModel):
     folder_id: int | None = None
     # The "Mentions: <entity>" filter (services.search.mentions_entity).
     entity_id: UUID | None = None
+    # The browse list's tag filter (GET /api/documents?tag_id=).
+    tag_id: int | None = None
+    # "Select all N documents" on the unfiltered browse list: with no text or
+    # filters the query matches every document in production_id. Explicit so
+    # an empty query never widens to a whole matter by accident.
+    whole_production: bool = False
 
     @field_validator("tz")
     @classmethod
