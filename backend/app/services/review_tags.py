@@ -3,7 +3,8 @@
 Accepting (or overriding) an AI classification writes a real DocumentTag —
 the same tags humans apply — so exports, filters, and queues don't care who
 decided. Seeded categories map to the seeded responsiveness/issues tags;
-custom review categories get-or-create a 'custom' tag. Nothing here commits.
+custom review categories get-or-create a 'custom' tag in the review project's
+matter, so it is never seen or used in another matter. Nothing here commits.
 """
 
 from sqlalchemy import func, select
@@ -11,6 +12,7 @@ from sqlalchemy import func, select
 from app.models import DocumentTag, Tag, User
 from app.models_review import AIReviewResult, ReviewProject
 from app.services.audit import log_action
+from app.services.tag_scope import tags_visible_in
 
 CATEGORY_TAG_MAP: dict[str, tuple[str, str]] = {
     "relevant": ("Responsive", "responsiveness"),
@@ -26,13 +28,18 @@ def decision_to_category(decision: str) -> str | None:
     return None
 
 
-async def resolve_tag_for_category(db, category_name: str, categories: list[dict]) -> Tag:
+async def resolve_tag_for_category(
+    db, category_name: str, categories: list[dict], production_id: int
+) -> Tag:
     """Resolve the Tag for a review category, creating a custom one if needed.
 
     Seeded categories (CATEGORY_TAG_MAP) look up their mapped (name, category)
     pair. Anything else is a custom review category: look up an existing
     'custom' tag by case-insensitive name, or create one using the color from
     the project's `categories` list (default 'blue').
+
+    Only global tags and tags of `production_id` (the review project's matter)
+    are considered, the matter's own first; a new tag belongs to that matter.
     """
     if category_name in CATEGORY_TAG_MAP:
         display_name, tag_category = CATEGORY_TAG_MAP[category_name]
@@ -41,12 +48,16 @@ async def resolve_tag_for_category(db, category_name: str, categories: list[dict
         tag_category = "custom"
 
     result = await db.execute(
-        select(Tag).where(
+        select(Tag)
+        .where(
             func.lower(Tag.name) == display_name.lower(),
             Tag.category == tag_category,
+            tags_visible_in([production_id]),
         )
+        # Matter-specific first (is_(None) is false for it), then oldest.
+        .order_by(Tag.production_id.is_(None), Tag.id)
     )
-    existing = result.scalar_one_or_none()
+    existing = result.scalars().first()
     if existing:
         return existing
 
@@ -56,7 +67,8 @@ async def resolve_tag_for_category(db, category_name: str, categories: list[dict
             color = cat.get("color", "blue")
             break
 
-    tag = Tag(name=display_name, category=tag_category, color=color)
+    tag = Tag(name=display_name, category=tag_category, color=color,
+              production_id=production_id)
     db.add(tag)
     await db.flush()
     return tag
@@ -81,7 +93,8 @@ async def apply_decision_tag(
     if tag_cache is not None and final_category in tag_cache:
         tag = tag_cache[final_category]
     else:
-        tag = await resolve_tag_for_category(db, final_category, project.categories or [])
+        tag = await resolve_tag_for_category(
+            db, final_category, project.categories or [], project.production_id)
         if tag_cache is not None:
             tag_cache[final_category] = tag
 

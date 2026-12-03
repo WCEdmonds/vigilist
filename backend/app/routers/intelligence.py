@@ -16,6 +16,8 @@ from app.schemas import (
     FamilyThreadOut, PropagateTagRequest, ThreadStats,
 )
 from app.services.audit import log_action
+from app.services.sql_arrays import ids_match
+from app.services.tag_scope import require_tags_fit
 
 router = APIRouter(prefix="/api", tags=["intelligence"])
 
@@ -252,6 +254,15 @@ async def propagate_tag(
             .where(Document.id != doc_id)
         )
         related_ids = [r[0] for r in members.all()]
+
+    # A matter's custom tag stays in that matter, even for duplicates found
+    # in another one.
+    productions = {doc.production_id}
+    if related_ids:
+        productions |= {r[0] for r in (await db.execute(
+            select(Document.production_id).where(ids_match(Document.id, related_ids))
+        )).all()}
+    await require_tags_fit(db, [body.tag_id], productions)
 
     # Apply tag to each related document
     tagged = 0

@@ -9,7 +9,7 @@ interface Props {
   onClose: () => void;
 }
 
-export default function QCReview({ sampleIds, onClose }: Props) {
+export default function QCReview({ sampleIds, productionId, onClose }: Props) {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [context, setContext] = useState<QCContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -56,7 +56,7 @@ export default function QCReview({ sampleIds, onClose }: Props) {
   // Load tags once
   useEffect(() => {
     if (tagsLoaded) return;
-    getTags()
+    getTags(productionId)
       .then(tags => {
         setAllTags(tags);
         setTagsLoaded(true);
@@ -65,7 +65,7 @@ export default function QCReview({ sampleIds, onClose }: Props) {
         // Non-fatal: overturn tag picker will be empty
         setTagsLoaded(true);
       });
-  }, [tagsLoaded]);
+  }, [tagsLoaded, productionId]);
 
   // Load context whenever index changes
   useEffect(() => {

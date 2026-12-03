@@ -525,7 +525,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
               {mobileTab === 'notes' && (
                 <>
                   <div style={{ flexShrink: 0 }}>
-                    <TagBar docId={doc.id} tags={doc.tags} onTagsChanged={handleTagsChanged} onAutoAdvance={handleAutoAdvance} familySize={familySize} />
+                    <TagBar docId={doc.id} productionId={doc.production_id} tags={doc.tags} onTagsChanged={handleTagsChanged} onAutoAdvance={handleAutoAdvance} familySize={familySize} />
                   </div>
                   <div style={{ flex: 1, overflow: 'auto', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
                     <NotesPanel docId={doc.id} mediaTime={mediaTime} onSeek={(t) => mediaRef.current?.seekTo(t)} />
@@ -599,7 +599,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
         <div className="viewer-left-sidebar">
           {/* Tags */}
           <div className="sidebar-section">
-            <TagBar docId={doc.id} tags={doc.tags} onTagsChanged={handleTagsChanged} onAutoAdvance={handleAutoAdvance} familySize={familySize} />
+            <TagBar docId={doc.id} productionId={doc.production_id} tags={doc.tags} onTagsChanged={handleTagsChanged} onAutoAdvance={handleAutoAdvance} familySize={familySize} />
           </div>
 
           {/* Notes & Pins — split evenly */}

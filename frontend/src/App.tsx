@@ -212,7 +212,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
 
   useEffect(() => {
     loadDocuments();
-    getTags().then(setAllTags).catch(e => console.warn('getTags failed:', e));
+    getTags(production.id).then(setAllTags).catch(e => console.warn('getTags failed:', e));
     getMyBatches(production.id).then(setMyBatches).catch(e => console.warn('getMyBatches failed:', e));
     getSourceParties(production.id).then(r => { setSourceParties(r.source_parties); setUndesignatedCount(r.undesignated); }).catch(e => console.warn('getSourceParties failed:', e));
     listFolders(production.id).then(setFolders).catch(e => console.warn('listFolders failed:', e));
@@ -394,7 +394,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     if (!name || bulkTagging) return;
     setBulkTagging(true);
     try {
-      const tag = await createTag({ name, category: 'custom', color: 'blue' });
+      const tag = await createTag(production.id, { name, category: 'custom', color: 'blue' });
       setAllTags(prev => [...prev, tag]);
       await bulkTag(Array.from(selectedIds), [tag.id]);
       setSelectedIds(new Set());
