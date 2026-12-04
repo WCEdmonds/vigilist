@@ -1,0 +1,33 @@
+# Backend image build for .github/workflows/backend-deploy.yml.
+#
+# Reuses the previous image's layers (BuildKit inline cache via the :latest
+# tag), so a code-only change rebuilds just the final COPY layer instead of
+# reinstalling LibreOffice and every Python package on each deploy.
+#
+#   gcloud builds submit backend --config backend/cloudbuild.yaml \
+#     --substitutions=_IMAGE=<registry path>,_TAG=<git sha>
+steps:
+  - id: pull-cache
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args: ["-c", "docker pull ${_IMAGE}:latest || echo 'no cached image yet'"]
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    env: ["DOCKER_BUILDKIT=1"]
+    args:
+      - build
+      - --build-arg
+      - BUILDKIT_INLINE_CACHE=1
+      - --cache-from
+      - ${_IMAGE}:latest
+      - -t
+      - ${_IMAGE}:${_TAG}
+      - -t
+      - ${_IMAGE}:latest
+      - .
+images:
+  - ${_IMAGE}:${_TAG}
+  - ${_IMAGE}:latest
+options:
+  machineType: E2_HIGHCPU_8
+timeout: 1800s

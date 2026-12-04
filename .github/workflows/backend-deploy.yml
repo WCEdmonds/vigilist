@@ -57,11 +57,11 @@ jobs:
           gcloud tasks queues describe $TASKS_QUEUE --location=$REGION --project=$PROJECT_ID 2>/dev/null \
             || gcloud tasks queues create $TASKS_QUEUE --location=$REGION --project=$PROJECT_ID
           # Throttle dispatch to what the worker can take, so Cloud Tasks queues
-          # work instead of collecting 429s and backing off. 30 concurrent
-          # dispatches = vigilist-worker --max-instances 30 x --concurrency 1
+          # work instead of collecting 429s and backing off. 100 concurrent
+          # dispatches = vigilist-worker --max-instances 100 x --concurrency 1
           # (below); change them together. max-attempts stays at the default 100.
           gcloud tasks queues update $TASKS_QUEUE --location=$REGION --project=$PROJECT_ID \
-            --max-concurrent-dispatches=30 --max-dispatches-per-second=10 --min-backoff=5s
+            --max-concurrent-dispatches=100 --max-dispatches-per-second=50 --min-backoff=5s
 
       - name: Grant Cloud Run compute SA cloudtasks.enqueuer
         run: |
@@ -77,6 +77,19 @@ jobs:
             --member="serviceAccount:${{ steps.meta.outputs.tasks_agent }}" \
             --role="roles/iam.serviceAccountTokenCreator" \
             --project=$PROJECT_ID --quiet
+
+      # One image for the API, the worker and the explode job. Cloud Build
+      # reuses the previous image's layers (backend/cloudbuild.yaml), so a
+      # code-only change doesn't reinstall LibreOffice and every package.
+      - name: Build image (cached)
+        id: image
+        run: |
+          IMAGE="us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/$SERVICE_NAME"
+          gcloud builds submit backend \
+            --config backend/cloudbuild.yaml \
+            --substitutions=_IMAGE=$IMAGE,_TAG=$GITHUB_SHA \
+            --project $PROJECT_ID --region $REGION --suppress-logs
+          echo "image=$IMAGE:$GITHUB_SHA" >> $GITHUB_OUTPUT
 
       - name: Run Alembic migrations against Neon
         run: |
@@ -103,15 +116,35 @@ jobs:
           URL=$(gcloud run services describe $SERVICE_NAME --region=$REGION --project=$PROJECT_ID --format='value(status.url)' 2>/dev/null || echo "")
           echo "url=$URL" >> $GITHUB_OUTPUT
 
-      - name: Deploy to Cloud Run
+      # The API, the task worker and the explode job all run the image built
+      # above; they deploy in parallel. Cloud Tasks (ingest batches, the
+      # ambient pipeline, re-OCR, renders) run on the separate private worker,
+      # so heavy work can't freeze the instances serving the app (incidents
+      # 2026-10-07 and 2026-10-30). Large PSTs/mboxes are unpacked once by the
+      # explode Job (backend/app/jobs/explode_pst.py), sized to hold an 11+ GB
+      # container in memory.
+      - name: Deploy API, worker and explode job (parallel)
         run: |
+          IMAGE="${{ steps.image.outputs.image }}"
           SERVICE_URL="${{ steps.url.outputs.url }}"
           # On first deploy the URL won't exist yet; fall back to convention
           if [ -z "$SERVICE_URL" ]; then
-            SERVICE_URL="https://${SERVICE_NAME}-$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')-uc.a.run.app"
+            SERVICE_URL="https://${SERVICE_NAME}-${{ steps.meta.outputs.project_number }}-uc.a.run.app"
           fi
+          # The worker and job get the web service's configuration (values are
+          # never echoed; the file holds the DB URL and is removed however this
+          # step exits). Secret-ref env vars (valueFrom) are intentionally not copied.
+          trap 'rm -f "$RUNNER_TEMP/worker-env.yaml" "$RUNNER_TEMP"/deploy-*.log' EXIT
+          gcloud run services describe $SERVICE_NAME --region=$REGION --project=$PROJECT_ID --format=json \
+            | jq -r '.spec.template.spec.containers[0].env[]? | select(.value != null) | "\(.name): \(.value | @json)"' \
+            > "$RUNNER_TEMP/worker-env.yaml"
+          if ! grep -q '^VIGILIST_DATABASE_URL:' "$RUNNER_TEMP/worker-env.yaml"; then
+            echo "::error::Could not resolve VIGILIST_DATABASE_URL from $SERVICE_NAME for the worker and explode job."
+            exit 1
+          fi
+
           gcloud run deploy $SERVICE_NAME \
-            --source backend \
+            --image "$IMAGE" \
             --region $REGION \
             --project $PROJECT_ID \
             --platform managed \
@@ -119,29 +152,11 @@ jobs:
             --timeout 3600 \
             --memory 4Gi \
             --update-env-vars="VIGILIST_CLOUD_RUN_SERVICE_URL=${SERVICE_URL},VIGILIST_CLOUD_TASKS_SERVICE_ACCOUNT=${{ steps.meta.outputs.compute_sa }},VIGILIST_GCP_PROJECT_ID=$PROJECT_ID,VIGILIST_GCP_LOCATION=$REGION,VIGILIST_CLOUD_TASKS_QUEUE=$TASKS_QUEUE" \
-            --quiet
+            --quiet > "$RUNNER_TEMP/deploy-api.log" 2>&1 &
+          API_PID=$!
 
-      - name: Grant compute SA run.invoker on the service
-        run: |
-          gcloud run services add-iam-policy-binding $SERVICE_NAME \
-            --member="serviceAccount:${{ steps.meta.outputs.compute_sa }}" \
-            --role="roles/run.invoker" \
-            --region=$REGION --project=$PROJECT_ID --quiet
-
-      # Cloud Tasks (ingest batches, the ambient pipeline, re-OCR, renders) run
-      # on a separate private service built from the same image, so heavy work
-      # can't freeze the instances serving the app. Incidents 2026-10-07 and
-      # 2026-10-30: a mailbox pipeline wedged vigilist-api instances and user
-      # requests (even sign-in) hung for 25+ minutes.
-      - name: Deploy task worker (same image, private)
-        run: |
-          API_JSON=$(gcloud run services describe $SERVICE_NAME --region=$REGION --project=$PROJECT_ID --format=json)
-          IMAGE=$(echo "$API_JSON" | jq -r '.spec.template.spec.containers[0].image')
-          # Same configuration as the web service (values are never echoed).
-          echo "$API_JSON" | jq -r '.spec.template.spec.containers[0].env[]? | select(.value != null) | "\(.name): \(.value | @json)"' > "$RUNNER_TEMP/worker-env.yaml"
           # --timeout must match large_ingest_chunk.WORKER_REQUEST_TIMEOUT_S (chunk stale window = it + 300 s).
-          # --max-instances 30 is provisional pending a speed test; the queue's
-          # --max-concurrent-dispatches (queue step above) must match it.
+          # --max-instances must match the queue's --max-concurrent-dispatches (queue step above).
           gcloud run deploy $WORKER_NAME \
             --image "$IMAGE" \
             --region $REGION \
@@ -154,10 +169,48 @@ jobs:
             --cpu 2 \
             --concurrency 1 \
             --min-instances 0 \
-            --max-instances 30 \
+            --max-instances 100 \
             --env-vars-file "$RUNNER_TEMP/worker-env.yaml" \
-            --quiet
-          rm -f "$RUNNER_TEMP/worker-env.yaml"
+            --quiet > "$RUNNER_TEMP/deploy-worker.log" 2>&1 &
+          WORKER_PID=$!
+
+          # --max-retries must match pst_explode.EXPLODE_JOB_MAX_RETRIES (2:
+          # three runs = large_ingest.MAX_SURVEY_ATTEMPTS; the last run gives
+          # the container up). Runs are started per container with arg
+          # overrides (pst_explode.trigger_explode_job).
+          gcloud run jobs deploy $EXPLODE_JOB_NAME \
+            --image "$IMAGE" \
+            --region $REGION \
+            --project $PROJECT_ID \
+            --service-account ${{ steps.meta.outputs.compute_sa }} \
+            --cpu 8 \
+            --memory 32Gi \
+            --task-timeout 4h \
+            --max-retries 2 \
+            --tasks 1 \
+            --command python \
+            --args=-m,app.jobs.explode_pst \
+            --env-vars-file "$RUNNER_TEMP/worker-env.yaml" \
+            --quiet > "$RUNNER_TEMP/deploy-job.log" 2>&1 &
+          JOB_PID=$!
+
+          FAILED=0
+          for entry in api:$API_PID worker:$WORKER_PID job:$JOB_PID; do
+            name="${entry%%:*}"
+            if wait "${entry#*:}"; then
+              echo "::group::deploy $name (ok)"; cat "$RUNNER_TEMP/deploy-$name.log"; echo "::endgroup::"
+            else
+              echo "::error::Deploy of $name failed"; cat "$RUNNER_TEMP/deploy-$name.log"; FAILED=1
+            fi
+          done
+          exit $FAILED
+
+      - name: Grant compute SA run.invoker on the service
+        run: |
+          gcloud run services add-iam-policy-binding $SERVICE_NAME \
+            --member="serviceAccount:${{ steps.meta.outputs.compute_sa }}" \
+            --role="roles/run.invoker" \
+            --region=$REGION --project=$PROJECT_ID --quiet
 
       - name: Allow Cloud Tasks to invoke the worker
         run: |
@@ -182,53 +235,6 @@ jobs:
                 --update-env-vars="VIGILIST_CLOUD_TASKS_WORKER_URL=$WORKER_URL" --quiet
             fi
           done
-
-      # Large PSTs (>= 1 GB) are unpacked once by a Cloud Run Job
-      # (backend/app/jobs/explode_pst.py): it downloads the PST into its
-      # in-memory /tmp, surveys it and explodes every item to Storage, so the
-      # chunk workers never open the PST. Same image and configuration as the
-      # worker; sized to hold an 11+ GB PST in memory.
-      - name: Deploy PST explode job (worker's image)
-        run: |
-          IMAGE=$(gcloud run services describe $WORKER_NAME --region=$REGION --project=$PROJECT_ID \
-            --format='value(spec.template.spec.containers[0].image)')
-          if [ -z "$IMAGE" ]; then
-            echo "::error::Could not resolve the $WORKER_NAME image."
-            exit 1
-          fi
-          # The worker's env (values are never echoed), VIGILIST_DATABASE_URL
-          # included, resolved from the service JSON with jq as above.
-          # Secret-ref env vars (valueFrom) are intentionally not copied, as
-          # for the worker: only plain values are carried over.
-          # The file holds the DB URL: remove it however this step exits.
-          trap 'rm -f "$RUNNER_TEMP/explode-env.yaml"' EXIT
-          gcloud run services describe $WORKER_NAME --region=$REGION --project=$PROJECT_ID --format=json \
-            | jq -r '.spec.template.spec.containers[0].env[]? | select(.value != null) | "\(.name): \(.value | @json)"' \
-            > "$RUNNER_TEMP/explode-env.yaml"
-          if ! grep -q '^VIGILIST_DATABASE_URL:' "$RUNNER_TEMP/explode-env.yaml"; then
-            echo "::error::Could not resolve VIGILIST_DATABASE_URL from $WORKER_NAME for the explode job."
-            rm -f "$RUNNER_TEMP/explode-env.yaml"
-            exit 1
-          fi
-          # --max-retries must match pst_explode.EXPLODE_JOB_MAX_RETRIES (2:
-          # three runs = large_ingest.MAX_SURVEY_ATTEMPTS; the last run gives
-          # the container up). Runs are started per container
-          # with arg overrides (pst_explode.trigger_explode_job).
-          gcloud run jobs deploy $EXPLODE_JOB_NAME \
-            --image "$IMAGE" \
-            --region $REGION \
-            --project $PROJECT_ID \
-            --service-account ${{ steps.meta.outputs.compute_sa }} \
-            --cpu 8 \
-            --memory 32Gi \
-            --task-timeout 4h \
-            --max-retries 2 \
-            --tasks 1 \
-            --command python \
-            --args=-m,app.jobs.explode_pst \
-            --env-vars-file "$RUNNER_TEMP/explode-env.yaml" \
-            --quiet
-          rm -f "$RUNNER_TEMP/explode-env.yaml"
 
       # jobs.run with container overrides needs run.jobs.runWithOverrides
       # (roles/run.developer), bound on this job only, not the project.
