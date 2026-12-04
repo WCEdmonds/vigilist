@@ -1,3 +1,4 @@
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AuditLog, User
@@ -20,7 +21,9 @@ async def log_action(
         resource_type=resource_type,
         resource_id=str(resource_id) if resource_id is not None else None,
         production_id=production_id,
-        details=details or {},
+        # JSONB: dates, UUIDs, sets etc. (e.g. a search query's date range)
+        # must become JSON values, or the whole action's commit fails.
+        details=jsonable_encoder(details or {}),
     )
     db.add(entry)
     # Don't commit — let the caller's transaction handle it.

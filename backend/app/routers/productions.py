@@ -194,7 +194,7 @@ async def get_pipeline(
         )
     ).one()
     key_players_resolved = None
-    if prod.brief and prod.brief.get("key_players"):
+    if isinstance(prod.brief, dict) and prod.brief.get("key_players"):
         try:
             from app.services.brief import resolve_key_players
             resolved = await resolve_key_players(
