@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
-  addProductionSetDocuments, createProductionSet, deleteProductionSet, fetchProducedPdf,
-  fetchProductionPackage, getProductionSet, getProductionSetManifest, getProductionSetMembers,
+  addProductionSetDocuments, createProductionSet, deleteProductionSet, getProducedPdfLink,
+  getProductionPackageLink, getProductionSet, getProductionSetManifest, getProductionSetMembers,
   createTag, getProductionSetValidation, lockProductionSet, packageProductionSet, preparePagesBulk,
-  renderProductionSet, unlockProductionSet,
+  renderProductionSet, startDownload, unlockProductionSet,
   type ManifestReport, type ProductionSetInfo, type ProductionSetMember,
   type ValidationConflict, type ValidationReport,
 } from '../api/client';
@@ -37,15 +37,6 @@ function countsLine(counts: Record<string, number | Record<string, number>>): st
     ? `${k}: ${v}`
     : Object.entries(v).map(([legend, n]) => `${legend}: ${n}`).join(' · ')))
     .filter(Boolean).join(' · ');
-}
-
-function saveBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 const NATIVE_LABELS: Record<string, string> = {
@@ -239,12 +230,12 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
 
   const handleDownloadPackage = () => run(async () => {
     if (!currentSetId || !set) return;
-    saveBlob(await fetchProductionPackage(currentSetId), `${set.prefix}_production.zip`);
+    startDownload((await getProductionPackageLink(currentSetId)).url);
   });
 
   const handleSpotCheck = (m: ProductionSetMember) => run(async () => {
     if (!currentSetId) return;
-    saveBlob(await fetchProducedPdf(currentSetId, m.document_id), `${m.bates_begin ?? m.control_number}.pdf`);
+    startDownload((await getProducedPdfLink(currentSetId, m.document_id)).url);
   });
 
   const conflictEntries: [string, ValidationConflict[]][] = validation

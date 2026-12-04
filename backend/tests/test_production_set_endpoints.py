@@ -1109,3 +1109,31 @@ def test_package_refuses_on_redaction_drift(monkeypatch):
         asyncio.run(rps.package_production_set(set_id=1, background_tasks=None, db=db, user=FakeUser()))
     assert exc.value.status_code == 409 and "SMITH000001" in exc.value.detail
     assert ps.package_status == "not_started"
+
+
+def test_package_download_link_mode_returns_the_url_for_the_browser(monkeypatch):
+    """fetch() can't follow the 307 cross-origin to Storage ("Failed to
+    fetch"); the UI asks for the link and navigates to it."""
+    _patch(monkeypatch)
+    monkeypatch.setattr(rps, "get_signed_url",
+                        lambda path, **kw: f"https://signed.example/{path}")
+    ps = FakePS(status="locked", package_status="packaged",
+                package_path="productions/1/production_sets/1/package/SMITH_production.zip")
+    db = FakeSession(get_objects={("ProductionSet", 1): ps})
+    out = asyncio.run(rps.download_package(set_id=1, link=True, db=db, user=FakeUser()))
+    assert out == {"url": "https://signed.example/productions/1/production_sets/1/package/SMITH_production.zip"}
+
+
+def test_produced_pdf_link_mode_returns_the_url(monkeypatch):
+    _patch(monkeypatch)
+    monkeypatch.setattr(rps, "get_signed_url",
+                        lambda path, **kw: f"https://signed.example/{path}")
+    d1 = uuid4()
+    item = FakeItem(d1, bates_begin="SMITH000004")
+    item.output_path = "productions/1/production_sets/1/SMITH000004.pdf"
+    db = FakeSession(
+        get_objects={("ProductionSet", 1): FakePS(status="locked")},
+        responders=[("production_set_items", FakeResult(items=[item]))],
+    )
+    out = asyncio.run(rps.get_produced_pdf(set_id=1, document_id=d1, link=True, db=db, user=FakeUser()))
+    assert out["url"].endswith("SMITH000004.pdf")
