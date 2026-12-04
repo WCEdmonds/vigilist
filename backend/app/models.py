@@ -971,3 +971,68 @@ class ChatMessage(Base):
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
     conversation = relationship("ChatConversation", back_populates="messages")
+
+
+# ── Claude connector (OAuth 2.1 for the remote MCP server) ──
+# Secrets (client secrets, auth codes, access/refresh tokens) are stored only
+# as SHA-256 hex digests; the plaintext exists only in the HTTP response that
+# hands it out. See app/routers/oauth.py and app/mcp_server.py.
+
+
+class OAuthClient(Base):
+    """A dynamically registered OAuth client (RFC 7591), e.g. claude.ai."""
+
+    __tablename__ = "oauth_clients"
+
+    client_id = Column(String(512), primary_key=True)
+    client_name = Column(String(200), nullable=True)
+    redirect_uris = Column(JSONB, nullable=False, default=list)
+    token_endpoint_auth_method = Column(String(32), nullable=False, default="none")
+    client_secret_hash = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class OAuthAuthorization(Base):
+    """One /oauth/authorize request: pending until the user decides on the
+    consent page, then carries the single-use authorization code."""
+
+    __tablename__ = "oauth_authorizations"
+
+    id = Column(String(64), primary_key=True)  # opaque pending-request id
+    client_id = Column(String(512), ForeignKey("oauth_clients.client_id", ondelete="CASCADE"), nullable=False)
+    redirect_uri = Column(Text, nullable=False)
+    state = Column(Text, nullable=True)
+    code_challenge = Column(String(128), nullable=False)
+    resource = Column(Text, nullable=True)
+    scope = Column(Text, nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    # Set when the user approves.
+    user_id = Column(String(128), ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
+    sign_in_provider = Column(String(100), nullable=True)
+    code_hash = Column(String(64), nullable=True, unique=True)
+    code_expires_at = Column(DateTime(timezone=True), nullable=True)
+    code_used_at = Column(DateTime(timezone=True), nullable=True)
+    denied_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class OAuthToken(Base):
+    """An access/refresh token pair. Refreshing revokes this row and issues a
+    new one carrying the same authorization_id."""
+
+    __tablename__ = "oauth_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    authorization_id = Column(String(64), nullable=True, index=True)
+    client_id = Column(String(512), ForeignKey("oauth_clients.client_id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(String(128), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    sign_in_provider = Column(String(100), nullable=True)
+    # RFC 8707 audience: the MCP resource URL this token is valid for.
+    resource = Column(Text, nullable=True)
+    access_token_hash = Column(String(64), nullable=False, unique=True)
+    refresh_token_hash = Column(String(64), nullable=True, unique=True)
+    access_expires_at = Column(DateTime(timezone=True), nullable=False)
+    refresh_expires_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -63,6 +63,9 @@ async def get_current_user(
 
     # P4-1: orgs that enforce SSO reject tokens from other providers.
     await enforce_org_sso(db, email, sign_in_provider)
+    # The Claude connector's consent step records it with the grant, so SSO
+    # enforcement can be re-checked on every MCP call.
+    request.state.sign_in_provider = sign_in_provider
 
     # Upsert user
     result = await db.execute(select(User).where(User.id == uid))

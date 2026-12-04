@@ -23,6 +23,7 @@ openpyxl>=3.1
 python-pptx>=0.6.23
 extract-msg>=0.48
 striprtf>=0.0.26
+mcp>=1.26,<2  # Claude connector: remote MCP server (FastMCP API; 2.x renamed it)
 tzdata  # zoneinfo data for slim images (search date bounds in the reviewer's timezone)
 
 libpff-python>=20260926
