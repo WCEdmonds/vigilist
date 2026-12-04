@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   addProductionSetDocuments, createProductionSet, deleteProductionSet, fetchProducedPdf,
   fetchProductionPackage, getProductionSet, getProductionSetManifest, getProductionSetMembers,
@@ -48,7 +48,9 @@ function saveBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-const fieldLabel = { fontSize: 'var(--text-xs)', color: 'var(--color-neutral-500)' } as const;
+const NATIVE_LABELS: Record<string, string> = {
+  spreadsheet: 'Spreadsheets', presentation: 'Presentations', audio: 'Audio', video: 'Video',
+};
 
 // The customer's pair: some documents Confidential, some AEO, some both.
 const STANDARD_DESIGNATIONS = [
@@ -246,293 +248,461 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     : [];
   const conflictTotal = validation?.total ?? 0;
 
-  return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-panel" style={{ width: 640, maxHeight: '85vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
-        <div className="modal-header">
-          <h3 style={{ margin: 0 }}>{set ? set.name : 'New production set'}</h3>
-          <button className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
-        </div>
+  // Esc closes, as the overlay click does — but not mid-request.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
 
-        {error && (
-          <div style={{ color: '#b00020', fontSize: 'var(--text-sm)', margin: 'var(--space-2) 0' }}>{error}</div>
-        )}
+  const firstBates = `${prefix}${String(startNumber).padStart(padding, '0')}`;
+  // Why "Create draft" is unavailable, said next to it rather than left as a grey bar.
+  const createBlocker = !name.trim()
+    ? 'Name the set to continue'
+    : !prefix.trim() ? 'Add a Bates prefix to continue' : '';
+  const lockBlocker = members.length === 0
+    ? 'Add documents to lock'
+    : needsPages.length > 0
+      ? 'Prepare pages first; this cannot be overridden'
+      : conflictTotal > 0 && !overrideConflicts ? 'Resolve or override the conflicts to lock' : '';
+
+  const submitCreate = (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || createBlocker) return;
+    handleCreate();
+  };
+
+  const title = set ? set.name : setId === 'new' ? 'New production set' : 'Production set';
+  const statusLine = set
+    ? (set.status === 'draft'
+      ? 'Draft. Bates numbers are assigned when you lock.'
+      : `Locked, ${set.bates_begin} – ${set.bates_end}`)
+    : setId === 'new'
+      ? 'Starts as a draft. Next: add documents and validate; Bates numbers are only assigned when you lock.'
+      : '';
+
+  return (
+    <div className="modal-overlay" onClick={() => { if (!busy) onClose(); }}>
+      <div className="modal-panel pb-panel" role="dialog" aria-modal="true"
+        aria-labelledby="pb-title" aria-describedby={statusLine ? 'pb-status' : undefined}
+        onClick={e => e.stopPropagation()}>
+        <div className="modal-header pb-header">
+          <div className="pb-heading">
+            <h2 className="modal-title" id="pb-title">{title}</h2>
+            {statusLine && <p className="pb-status" id="pb-status">{statusLine}</p>}
+          </div>
+          <button type="button" className="modal-close-btn" aria-label="Close" onClick={onClose} disabled={busy}>&times;</button>
+        </div>
 
         {/* ── Create ── */}
         {!set && setId === 'new' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
-            <label><span style={fieldLabel}>Name</span>
-              <input className="input" value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Volume 1" maxLength={255} />
-            </label>
-            <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
-              <label style={{ flex: 2 }}><span style={fieldLabel}>Bates prefix</span>
-                <input className="input" value={prefix} onChange={e => setPrefix(e.target.value.toUpperCase())} maxLength={50} />
-              </label>
-              <label style={{ flex: 1 }}><span style={fieldLabel}>Digits</span>
-                <input className="input" type="number" min={1} max={12} value={padding} onChange={e => setPadding(Number(e.target.value))} />
-              </label>
-              <label style={{ flex: 1 }}><span style={fieldLabel}>Start at</span>
-                <input className="input" type="number" min={1} value={startNumber} onChange={e => setStartNumber(Number(e.target.value))} />
-              </label>
+          <form className="pb-form" onSubmit={submitCreate} noValidate>
+            <div className="pb-body">
+              {error && <div className="pb-alert" role="alert">{error}</div>}
+
+              <section className="sf-section" aria-labelledby="pb-name-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-name-title"><label htmlFor="pb-name">Name</label></h3>
+                </div>
+                <p className="sf-hint" id="pb-name-hint">How this set is listed under Productions.</p>
+                <input id="pb-name" className="input input-sm" value={name} autoFocus
+                  aria-describedby="pb-name-hint"
+                  onChange={e => setName(e.target.value)} placeholder="e.g. Volume 1" maxLength={255} />
+              </section>
+
+              <section className="sf-section" aria-labelledby="pb-bates-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-bates-title">Bates numbering</h3>
+                </div>
+                <p className="sf-hint">Stamped on every produced page, counting up from the start number.</p>
+                <div className="pb-bates">
+                  <div className="pb-bates-grid">
+                    <div className="pb-bates-prefix">
+                      <label className="input-label" htmlFor="pb-prefix">Prefix</label>
+                      <input id="pb-prefix" className="input input-sm pb-mono" value={prefix}
+                        aria-invalid={!prefix.trim() || undefined}
+                        onChange={e => setPrefix(e.target.value.toUpperCase())} maxLength={50} />
+                    </div>
+                    <div>
+                      <label className="input-label" htmlFor="pb-digits">Digits</label>
+                      <input id="pb-digits" className="input input-sm" type="number" min={1} max={12} value={padding}
+                        onChange={e => setPadding(Number(e.target.value))} />
+                    </div>
+                    <div>
+                      <label className="input-label" htmlFor="pb-start">Start at</label>
+                      <input id="pb-start" className="input input-sm" type="number" min={1} value={startNumber}
+                        aria-describedby={startHint ? 'pb-start-hint' : undefined}
+                        onChange={e => setStartNumber(Number(e.target.value))} />
+                    </div>
+                  </div>
+                  <div className="pb-stamp-wrap">
+                    <span className="pb-stamp-label" id="pb-stamp-label">First page</span>
+                    <output className="pb-stamp" aria-labelledby="pb-stamp-label" htmlFor="pb-prefix pb-digits pb-start">{firstBates}</output>
+                  </div>
+                </div>
+                {startHint && <p className="sf-note" id="pb-start-hint">Start number {startHint}.</p>}
+              </section>
+
+              <section className="sf-section" aria-labelledby="pb-order-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-order-title"><label htmlFor="pb-sort">Order</label></h3>
+                </div>
+                <p className="sf-hint" id="pb-sort-hint">The sequence Bates numbers follow through the set.</p>
+                <select id="pb-sort" className="input input-sm pb-narrow" value={sortKey}
+                  aria-describedby="pb-sort-hint" onChange={e => setSortKey(e.target.value)}>
+                  <option value="control_number">Control number (load order)</option>
+                  <option value="custodian_date">Custodian, then date</option>
+                </select>
+              </section>
+
+              <section className="sf-section" aria-labelledby="pb-conf-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-conf-title">Confidentiality</h3>
+                </div>
+                <p className="sf-hint">
+                  {designationTags.length > 0
+                    ? 'Documents with a designation tag get that tag’s legend (both tags, both legends). Every other document gets the default legend.'
+                    : 'Stamp one legend on the whole set, or code documents with designation tags to mark some Confidential and others Attorneys’ Eyes Only.'}
+                </p>
+                <label className="input-label" htmlFor="pb-designation">Default legend <span className="pb-optional">optional</span></label>
+                <input id="pb-designation" className="input input-sm pb-narrow" value={designation}
+                  onChange={e => setDesignation(e.target.value)} placeholder="e.g. CONFIDENTIAL" maxLength={100} />
+                <div className="pb-tags">
+                  {designationTags.length > 0 ? (
+                    <>
+                      <span className="input-label" id="pb-dtags-label">Designation tags</span>
+                      <ul className="pb-tag-list" aria-labelledby="pb-dtags-label">
+                        {designationTags.map(t => (
+                          <li key={t.id} className="pb-tag">
+                            <span className="pb-tag-name">{t.name}</span>
+                            <span className="pb-tag-legend">{t.designation}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : (
+                    <div className="pb-tags-empty">
+                      <span>No designation tags in this matter yet.</span>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleCreateDesignationTags}>
+                        Create Confidential &amp; AEO tags
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {designationError && <p className="sf-error" role="alert">{designationError}</p>}
+              </section>
+
+              <section className="sf-section" aria-labelledby="pb-output-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-output-title">Output</h3>
+                </div>
+                <p className="sf-hint">How the documents are delivered.</p>
+                <span className="input-label" id="pb-format-label">Image format</span>
+                <div className="sf-scope pb-scope" role="radiogroup" aria-labelledby="pb-format-label">
+                  {([
+                    ['pdf', 'PDF per document'],
+                    ['tiff', 'Single-page TIFF'],
+                  ] as const).map(([value, label]) => (
+                    <label key={value} className="sf-seg">
+                      <input type="radio" name="pb-format" value={value}
+                        checked={imageFormat === value} onChange={() => setImageFormat(value)} />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="sf-note">
+                  {imageFormat === 'pdf'
+                    ? 'One multi-page PDF for each document.'
+                    : 'The classic load-file format: one TIFF image per page.'}
+                </p>
+
+                <fieldset className="pb-fieldset">
+                  <legend className="input-label">Produce natively</legend>
+                  <p className="sf-hint" id="pb-native-hint">
+                    Ship the original file instead of page images for these types. Applies only to documents set to Produce.
+                  </p>
+                  <div className="pb-chips">
+                    {['spreadsheet', 'presentation', 'audio', 'video'].map(t => (
+                      <label key={t} className="pb-check-chip">
+                        <input
+                          type="checkbox"
+                          aria-describedby="pb-native-hint"
+                          checked={nativeTypes.includes(t)}
+                          onChange={e => setNativeTypes(prev => e.target.checked ? [...prev, t] : prev.filter(x => x !== t))}
+                        />
+                        <span>{NATIVE_LABELS[t]}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <label className="input-label" htmlFor="pb-volume">Volume size cap <span className="pb-optional">optional</span></label>
+                <div className="pb-unit-input">
+                  <input id="pb-volume" className="input input-sm" type="number" min={50} value={volumeCap}
+                    aria-describedby="pb-volume-hint"
+                    onChange={e => setVolumeCap(e.target.value)} placeholder="No cap" />
+                  <span className="pb-unit" aria-hidden="true">MB</span>
+                </div>
+                <p className="sf-note" id="pb-volume-hint">Splits the package into volumes no larger than this. Empty means one volume.</p>
+              </section>
             </div>
-            {startHint && <div style={{ ...fieldLabel, marginTop: -4 }}>{startHint}</div>}
-            <div style={{ ...fieldLabel }}>Preview: {prefix}{String(startNumber).padStart(padding, '0')}</div>
-            <label><span style={fieldLabel}>Sort order</span>
-              <select className="input" value={sortKey} onChange={e => setSortKey(e.target.value)}>
-                <option value="control_number">Control number (load order)</option>
-                <option value="custodian_date">Custodian, then date</option>
-              </select>
-            </label>
-            <label><span style={fieldLabel}>Default confidentiality designation (optional)</span>
-              <input className="input" value={designation} onChange={e => setDesignation(e.target.value)} placeholder="e.g. CONFIDENTIAL" maxLength={100} />
-            </label>
-            <div style={{ ...fieldLabel, marginTop: -4 }}>
-              {designationTags.length > 0 ? (
-                <>Documents tagged {designationTags.map(t => `“${t.name}”`).join(' or ')} are stamped with
-                  that tag’s legend (both tags: both legends); every other document gets the default above.</>
-              ) : (
-                <>
-                  To stamp some documents Confidential and others Attorneys’ Eyes Only, code them with
-                  designation tags.{' '}
-                  <button type="button" className="btn btn-ghost btn-xs" onClick={handleCreateDesignationTags}>
-                    Create Confidential &amp; AEO tags
-                  </button>
-                </>
-              )}
-              {designationError && <div role="alert" style={{ color: 'var(--color-danger, #b42318)' }}>{designationError}</div>}
-            </div>
-            <div>
-              <span style={fieldLabel}>Image format</span>
-              <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                <button type="button"
-                  className={imageFormat === 'pdf' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
-                  onClick={() => setImageFormat('pdf')}>
-                  PDF per document
-                </button>
-                <button type="button"
-                  className={imageFormat === 'tiff' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
-                  onClick={() => setImageFormat('tiff')}>
-                  Single-page TIFF (classic)
+
+            <div className="sf-footer pb-footer">
+              <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} disabled={busy}>Cancel</button>
+              <div className="pb-footer-end">
+                {createBlocker && <span className="pb-blocker" id="pb-create-why">{createBlocker}</span>}
+                <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !!createBlocker}
+                  aria-describedby={createBlocker ? 'pb-create-why' : undefined}>
+                  {busy ? 'Creating…' : 'Create draft'}
                 </button>
               </div>
             </div>
-            <div>
-              <span style={fieldLabel}>Produce natively (instead of images; produce-disposition docs only)</span>
-              <div style={{ display: 'flex', gap: 'var(--space-3)', marginTop: 4, fontSize: 'var(--text-xs)', flexWrap: 'wrap' }}>
-                {['spreadsheet', 'presentation', 'audio', 'video'].map(t => (
-                  <label key={t}>
-                    <input
-                      type="checkbox"
-                      checked={nativeTypes.includes(t)}
-                      onChange={e => setNativeTypes(prev => e.target.checked ? [...prev, t] : prev.filter(x => x !== t))}
-                    />
-                    {' '}{t}
-                  </label>
-                ))}
-              </div>
-            </div>
-            <label style={{ maxWidth: 260 }}><span style={fieldLabel}>Max volume size (MB, optional)</span>
-              <input className="input" type="number" min={50} value={volumeCap}
-                onChange={e => setVolumeCap(e.target.value)} placeholder="single volume" />
-            </label>
-            <button className="btn btn-primary" disabled={busy || !name.trim() || !prefix.trim()} onClick={handleCreate}>
-              Create draft
-            </button>
-          </div>
+          </form>
         )}
 
         {/* ── Draft: build + validate ── */}
         {set && set.status === 'draft' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
-            <div style={{ fontSize: 'var(--text-sm)' }}>
-              <strong>{members.length}</strong> document{members.length === 1 ? '' : 's'} in this set
-              {lastAdd && <div style={fieldLabel}>{lastAdd}</div>}
+          <>
+            <div className="pb-body">
+              {error && <div className="pb-alert" role="alert">{error}</div>}
+
+              <section className="sf-section" aria-labelledby="pb-docs-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-docs-title">Documents</h3>
+                  <span className="pb-count"><strong>{members.length}</strong> in this set</span>
+                </div>
+                <p className="sf-hint">Add everything carrying a tag, or the documents selected in the list.</p>
+                <div className="pb-add-row">
+                  <div className="pb-add-tag">
+                    <label className="input-label" htmlFor="pb-add-tag">Tag</label>
+                    <select id="pb-add-tag" className="input input-sm" value={addTagId}
+                      onChange={e => setAddTagId(e.target.value ? Number(e.target.value) : '')}>
+                      <option value="">Choose a tag…</option>
+                      {tags.map(t => <option key={t.id} value={t.id}>{t.category}: {t.name}</option>)}
+                    </select>
+                  </div>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={busy || addTagId === ''}
+                    onClick={() => addTagId !== '' && handleAdd({ tag_id: addTagId })}>
+                    Add tagged
+                  </button>
+                  {/* Adding takes explicit ids, so an "all N" selection can't be
+                      sent as-is: tag them in one go, then use Add tagged. */}
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={busy || selectedIds.size === 0 || selectionIsAll}
+                    title={selectionIsAll ? 'With all documents selected, tag them first (Tag all…), then use Add tagged' : undefined}
+                    onClick={() => handleAdd({ document_ids: Array.from(selectedIds) })}>
+                    {selectionIsAll ? 'Add selected (tag first)' : `Add ${selectedIds.size} selected`}
+                  </button>
+                </div>
+                <fieldset className="pb-fieldset pb-options">
+                  <legend className="visually-hidden">When adding</legend>
+                  <label className="pb-check"><input type="checkbox" checked={includeFamilies} onChange={e => setIncludeFamilies(e.target.checked)} /> Include families</label>
+                  <label className="pb-check"><input type="checkbox" checked={excludeDuplicates} onChange={e => setExcludeDuplicates(e.target.checked)} /> Exclude duplicates</label>
+                  <label className="pb-check"><input type="checkbox" checked={excludeReceived} onChange={e => setExcludeReceived(e.target.checked)} /> Exclude received documents</label>
+                </fieldset>
+                {lastAdd && <p className="sf-note" role="status">{lastAdd}</p>}
+              </section>
+
+              <section className="sf-section" aria-labelledby="pb-val-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-val-title">Validation</h3>
+                  <button type="button" className="sf-clear" disabled={busy || !currentSetId}
+                    onClick={() => currentSetId && run(() => getProductionSetValidation(currentSetId).then(setValidation))}>
+                    Re-check
+                  </button>
+                </div>
+                <p className="sf-hint">Pages that need preparing block the lock; other conflicts can be overridden.</p>
+                {needsPages.length > 0 && (
+                  <div role="status" className="pb-callout pb-callout-warn">
+                    {preparing ? (
+                      <><span className="spinner spinner-sm" /> Preparing pages for {needsPages.length} document{needsPages.length === 1 ? '' : 's'}…</>
+                    ) : (
+                      <>
+                        <span>{needsPages.length} document{needsPages.length === 1 ? ' needs' : 's need'} pages prepared before lock.</span>
+                        <button type="button" className="btn btn-secondary btn-xs" disabled={busy} onClick={handlePreparePages}>Prepare pages</button>
+                      </>
+                    )}
+                  </div>
+                )}
+                {conflictTotal === 0 ? (
+                  <div className="pb-callout pb-callout-ok">No conflicts. Ready to lock.</div>
+                ) : (
+                  <div className="pb-conflicts">
+                    {conflictEntries.map(([category, items]) => (
+                      <div key={category} className="pb-conflict">
+                        <div className="pb-conflict-title">
+                          {CONFLICT_LABELS[category] ?? category} <span className="pb-conflict-n">{items.length}</span>
+                        </div>
+                        <ul className="pb-conflict-list">
+                          {items.slice(0, 25).map(c => (
+                            <li key={`${category}-${c.document_id}`}>
+                              <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(c.document_id)}>
+                                {c.control_number}
+                              </button>
+                              <span>{c.detail}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        {items.length > 25 && <p className="sf-note">…and {items.length - 25} more</p>}
+                      </div>
+                    ))}
+                    <label className="pb-check pb-override">
+                      <input type="checkbox" checked={overrideConflicts} onChange={e => setOverrideConflicts(e.target.checked)} />
+                      {' '}Override conflicts. This is recorded with my name.
+                    </label>
+                  </div>
+                )}
+              </section>
             </div>
 
-            <div style={{ display: 'flex', gap: 'var(--space-2)', alignItems: 'flex-end', flexWrap: 'wrap' }}>
-              <label style={{ minWidth: 180 }}><span style={fieldLabel}>Add by tag</span>
-                <select className="input input-sm" value={addTagId} onChange={e => setAddTagId(e.target.value ? Number(e.target.value) : '')}>
-                  <option value="">Choose a tag…</option>
-                  {tags.map(t => <option key={t.id} value={t.id}>{t.category}: {t.name}</option>)}
-                </select>
-              </label>
-              <button className="btn btn-secondary btn-sm" disabled={busy || addTagId === ''}
-                onClick={() => addTagId !== '' && handleAdd({ tag_id: addTagId })}>
-                Add tagged
-              </button>
-              {/* Adding takes explicit ids, so an "all N" selection can't be
-                  sent as-is: tag them in one go, then use Add tagged. */}
-              <button className="btn btn-secondary btn-sm" disabled={busy || selectedIds.size === 0 || selectionIsAll}
-                title={selectionIsAll ? 'With all documents selected, tag them first (Tag all…), then use Add tagged' : undefined}
-                onClick={() => handleAdd({ document_ids: Array.from(selectedIds) })}>
-                {selectionIsAll ? 'Add selected (tag first)' : `Add ${selectedIds.size} selected`}
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 'var(--space-4)', fontSize: 'var(--text-xs)' }}>
-              <label><input type="checkbox" checked={includeFamilies} onChange={e => setIncludeFamilies(e.target.checked)} /> Include families</label>
-              <label><input type="checkbox" checked={excludeDuplicates} onChange={e => setExcludeDuplicates(e.target.checked)} /> Exclude duplicates</label>
-              <label><input type="checkbox" checked={excludeReceived} onChange={e => setExcludeReceived(e.target.checked)} /> Exclude received documents</label>
-            </div>
-
-            <div style={{ borderTop: '1px solid rgba(20, 24, 29,0.1)', paddingTop: 'var(--space-3)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong style={{ fontSize: 'var(--text-sm)' }}>Validation</strong>
-                <button className="btn btn-ghost btn-xs" disabled={busy || !currentSetId}
-                  onClick={() => currentSetId && run(() => getProductionSetValidation(currentSetId).then(setValidation))}>
-                  Re-check
+            <div className="sf-footer pb-footer">
+              <button type="button" className="btn btn-ghost btn-sm pb-danger-text" disabled={busy} onClick={handleDelete}>Delete draft</button>
+              <div className="pb-footer-end">
+                {lockBlocker && <span className="pb-blocker" id="pb-lock-why">{lockBlocker}</span>}
+                <button type="button" className="btn btn-primary btn-sm"
+                  disabled={busy || members.length === 0 || needsPages.length > 0 || (conflictTotal > 0 && !overrideConflicts)}
+                  aria-describedby={lockBlocker ? 'pb-lock-why' : undefined}
+                  onClick={handleLock}>
+                  Lock &amp; assign Bates
                 </button>
               </div>
-              {needsPages.length > 0 && (
-                <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', marginBottom: 'var(--space-2)',
-                                            fontSize: 'var(--text-sm)', background: 'rgba(246,173,85,0.12)', padding: '6px 8px', borderRadius: 4 }}>
-                  {preparing ? (
-                    <><span className="spinner" /> Preparing pages for {needsPages.length} document{needsPages.length === 1 ? '' : 's'}…</>
-                  ) : (
-                    <>
-                      <span>{needsPages.length} document{needsPages.length === 1 ? ' needs' : 's need'} pages prepared before lock.</span>
-                      <button className="btn btn-secondary btn-xs" disabled={busy} onClick={handlePreparePages}>Prepare pages</button>
-                    </>
-                  )}
-                </div>
-              )}
-              {conflictTotal === 0 ? (
-                <div style={{ color: '#1a7f37', fontSize: 'var(--text-sm)' }}>No conflicts — ready to lock.</div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
-                  {conflictEntries.map(([category, items]) => (
-                    <div key={category}>
-                      <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: '#b00020' }}>
-                        {CONFLICT_LABELS[category] ?? category} ({items.length})
-                      </div>
-                      {items.slice(0, 25).map(c => (
-                        <div key={`${category}-${c.document_id}`} style={{ fontSize: 'var(--text-xs)', display: 'flex', gap: 6 }}>
-                          <button className="btn btn-ghost btn-xs" style={{ padding: '0 4px' }} onClick={() => onOpenDoc(c.document_id)}>
-                            {c.control_number}
-                          </button>
-                          <span style={{ color: 'var(--color-neutral-600)' }}>{c.detail}</span>
-                        </div>
-                      ))}
-                      {items.length > 25 && <div style={fieldLabel}>…and {items.length - 25} more</div>}
-                    </div>
-                  ))}
-                  <label style={{ fontSize: 'var(--text-xs)' }}>
-                    <input type="checkbox" checked={overrideConflicts} onChange={e => setOverrideConflicts(e.target.checked)} />
-                    {' '}Override conflicts — this is recorded with my name
-                  </label>
-                </div>
-              )}
             </div>
-
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={handleDelete}>Delete draft</button>
-              <button className="btn btn-primary"
-                disabled={busy || members.length === 0 || needsPages.length > 0 || (conflictTotal > 0 && !overrideConflicts)}
-                title={needsPages.length > 0 ? 'Prepare pages first — this cannot be overridden' : undefined}
-                onClick={handleLock}>
-                Lock &amp; assign Bates
-              </button>
-            </div>
-          </div>
+          </>
         )}
 
         {/* ── Locked: render / package ── */}
         {set && set.status === 'locked' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
-            <div style={{ fontSize: 'var(--text-sm)' }}>
-              <strong>{set.doc_count}</strong> docs · <strong>{set.page_count ?? '—'}</strong> pages · {set.bates_begin} – {set.bates_end}
-              {set.designation && <> · {set.designation}</>}
-              {' '}· {(set.image_format || 'pdf').toUpperCase()}
-              {set.volume_max_mb ? <> · volumes ≤ {set.volume_max_mb} MB</> : null}
-              {set.native_file_types && set.native_file_types.length > 0 && (
-                <> · native: {set.native_file_types.join(', ')}</>
-              )}
-              {set.conflicts_overridden_by && (
-                <div style={{ ...fieldLabel, color: '#9a6700' }}>Conflicts overridden by {set.conflicts_overridden_by}</div>
-              )}
-            </div>
+          <div className="pb-body">
+            {error && <div className="pb-alert" role="alert">{error}</div>}
 
-            {manifest && (
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-neutral-600)' }}>
-                {countsLine(manifest.counts)}
-                <div style={{ color: manifest.continuity.ok ? '#1a7f37' : '#b00020' }}>
-                  {manifest.continuity.ok ? 'Bates continuity verified — no gaps or overlaps.' : `Continuity errors: ${manifest.continuity.errors.join('; ')}`}
-                </div>
-              </div>
-            )}
-
-            {(set.package_status === 'not_started' || set.package_status === 'error') && set.render_status !== 'rendering' && (
-              <div>
-                <button className="btn btn-ghost btn-xs" disabled={busy} onClick={handleUnlock}
-                        title="Back to draft: releases the Bates numbers and discards rendered pages">
-                  Unlock
-                </button>
-              </div>
-            )}
-            {set.render_status === 'not_started' && (
-              <button className="btn btn-primary" disabled={busy} onClick={handleRender}>
-                Render production (burn redactions + stamp Bates)
-              </button>
-            )}
-            {set.render_status === 'rendering' && (
-              <div style={{ fontSize: 'var(--text-sm)' }}>
-                Rendering… {set.rendered_count}/{set.doc_count}
-                <div style={{ height: 6, background: 'rgba(20, 24, 29,0.1)', borderRadius: 3, marginTop: 4 }}>
-                  <div style={{ height: 6, width: `${set.doc_count ? Math.round((set.rendered_count / set.doc_count) * 100) : 0}%`, background: 'var(--color-primary, #14181d)', borderRadius: 3 }} />
-                </div>
-              </div>
-            )}
-            {set.render_status === 'error' && (
-              <div style={{ fontSize: 'var(--text-sm)' }}>
-                <div style={{ color: '#b00020' }}>Render failed: {set.render_error}</div>
-                <button className="btn btn-secondary btn-sm" disabled={busy} onClick={handleRender}>Re-render</button>
-              </div>
-            )}
-            {set.render_status === 'rendered' && (
-              <div style={{ display: 'flex', gap: 'var(--space-2)', alignItems: 'center', flexWrap: 'wrap' }}>
-                {set.package_status === 'not_started' && (
-                  <button className="btn btn-primary" disabled={busy} onClick={handlePackage}>
-                    Package (DAT/OPT + PDFs + manifest ZIP)
+            <section className="sf-section" aria-labelledby="pb-sum-title">
+              <div className="sf-head">
+                <h3 className="sf-title" id="pb-sum-title">Summary</h3>
+                {(set.package_status === 'not_started' || set.package_status === 'error') && set.render_status !== 'rendering' && (
+                  <button type="button" className="sf-clear" disabled={busy} onClick={handleUnlock}
+                    title="Back to draft: releases the Bates numbers and discards rendered pages">
+                    Unlock
                   </button>
                 )}
-                {set.package_status === 'packaging' && <span style={{ fontSize: 'var(--text-sm)' }}>Packaging…</span>}
-                {set.package_status === 'error' && (
-                  <>
-                    <span style={{ color: '#b00020', fontSize: 'var(--text-sm)' }}>Packaging failed: {set.package_error}</span>
-                    <button className="btn btn-secondary btn-sm" disabled={busy} onClick={handlePackage}>Retry</button>
-                  </>
-                )}
-                {set.package_status === 'packaged' && (
-                  <>
-                    <button className="btn btn-primary" disabled={busy} onClick={handleDownloadPackage}>Download package</button>
-                    <button className="btn btn-ghost btn-sm" disabled={busy} onClick={handlePackage}>Re-package</button>
-                  </>
-                )}
               </div>
-            )}
+              <div className="pb-bates-range">
+                <span className="pb-stamp">{set.bates_begin}</span>
+                <span className="pb-range-sep">to</span>
+                <span className="pb-stamp">{set.bates_end}</span>
+              </div>
+              <dl className="pb-facts">
+                <div><dt>Documents</dt><dd>{set.doc_count}</dd></div>
+                <div><dt>Pages</dt><dd>{set.page_count ?? '—'}</dd></div>
+                <div><dt>Format</dt><dd>{(set.image_format || 'pdf').toUpperCase()}</dd></div>
+                {set.designation && <div><dt>Legend</dt><dd>{set.designation}</dd></div>}
+                {set.volume_max_mb ? <div><dt>Volumes</dt><dd>≤ {set.volume_max_mb} MB</dd></div> : null}
+                {set.native_file_types && set.native_file_types.length > 0 && (
+                  <div><dt>Native</dt><dd>{set.native_file_types.join(', ')}</dd></div>
+                )}
+              </dl>
+              {set.conflicts_overridden_by && (
+                <p className="sf-note pb-warn-text">Conflicts overridden by {set.conflicts_overridden_by}</p>
+              )}
+              {manifest && (
+                <>
+                  <p className="sf-note">{countsLine(manifest.counts)}</p>
+                  <p className={manifest.continuity.ok ? 'sf-note pb-ok-text' : 'sf-error'}>
+                    {manifest.continuity.ok ? 'Bates continuity verified: no gaps or overlaps.' : `Continuity errors: ${manifest.continuity.errors.join('; ')}`}
+                  </p>
+                </>
+              )}
+            </section>
+
+            <section className="sf-section" aria-labelledby="pb-render-title">
+              <div className="sf-head">
+                <h3 className="sf-title" id="pb-render-title">Render and package</h3>
+              </div>
+              <p className="sf-hint">Rendering burns in redactions and stamps Bates numbers. Packaging builds the load files, images and manifest into one ZIP.</p>
+              {set.render_status === 'not_started' && (
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleRender}>
+                  Render production (burn redactions + stamp Bates)
+                </button>
+              )}
+              {set.render_status === 'rendering' && (
+                <div className="pb-progress" role="status">
+                  <span>Rendering… {set.rendered_count}/{set.doc_count}</span>
+                  <div className="pb-progress-track">
+                    <div className="pb-progress-bar" style={{ width: `${set.doc_count ? Math.round((set.rendered_count / set.doc_count) * 100) : 0}%` }} />
+                  </div>
+                </div>
+              )}
+              {set.render_status === 'error' && (
+                <div className="pb-actions">
+                  <span className="sf-error" role="alert">Render failed: {set.render_error}</span>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={handleRender}>Re-render</button>
+                </div>
+              )}
+              {set.render_status === 'rendered' && (
+                <div className="pb-actions">
+                  {set.package_status === 'not_started' && (
+                    <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handlePackage}>
+                      Package (DAT/OPT + PDFs + manifest ZIP)
+                    </button>
+                  )}
+                  {set.package_status === 'packaging' && <span className="pb-muted" role="status"><span className="spinner spinner-sm" /> Packaging…</span>}
+                  {set.package_status === 'error' && (
+                    <>
+                      <span className="sf-error" role="alert">Packaging failed: {set.package_error}</span>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={handlePackage}>Retry</button>
+                    </>
+                  )}
+                  {set.package_status === 'packaged' && (
+                    <>
+                      <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleDownloadPackage}>Download package</button>
+                      <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={handlePackage}>Re-package</button>
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
 
             {members.length > 0 && (
-              <div style={{ borderTop: '1px solid rgba(20, 24, 29,0.1)', paddingTop: 'var(--space-2)' }}>
-                <div style={{ ...fieldLabel, marginBottom: 4 }}>Members {members.length > 100 ? '(first 100)' : ''}</div>
-                <div style={{ maxHeight: 220, overflowY: 'auto', fontSize: 'var(--text-xs)' }}>
-                  {members.slice(0, 100).map(m => (
-                    <div key={m.document_id} style={{ display: 'flex', gap: 'var(--space-2)', alignItems: 'center', padding: '2px 0' }}>
-                      <span style={{ minWidth: 110, fontWeight: 600 }}>{m.bates_begin}</span>
-                      <span style={{ flex: 1, color: 'var(--color-neutral-600)' }}>{m.control_number}</span>
-                      <span style={{ minWidth: 90 }}>{m.disposition}</span>
-                      <span style={{ minWidth: 40 }}>{m.pages} pg</span>
-                      {set.render_status === 'rendered' && (
-                        <button className="btn btn-ghost btn-xs" disabled={busy} onClick={() => handleSpotCheck(m)}>PDF</button>
-                      )}
-                    </div>
-                  ))}
+              <section className="sf-section" aria-labelledby="pb-members-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-members-title">Documents</h3>
+                  {members.length > 100 && <span className="pb-count">first 100 of {members.length}</span>}
                 </div>
-              </div>
+                <div className="pb-members">
+                  <table className="pb-members-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Bates</th>
+                        <th scope="col">Control no.</th>
+                        <th scope="col">Disposition</th>
+                        <th scope="col">Pages</th>
+                        {set.render_status === 'rendered' && <th scope="col"><span className="visually-hidden">Spot check</span></th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {members.slice(0, 100).map(m => (
+                        <tr key={m.document_id}>
+                          <td className="pb-mono">{m.bates_begin}</td>
+                          <td>{m.control_number}</td>
+                          <td>{m.disposition}</td>
+                          <td>{m.pages}</td>
+                          {set.render_status === 'rendered' && (
+                            <td><button type="button" className="btn btn-ghost btn-xs" disabled={busy} onClick={() => handleSpotCheck(m)}>PDF</button></td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
             )}
           </div>
         )}
 
-        {!set && setId !== 'new' && !error && (
-          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-neutral-500)' }}>Loading…</div>
+        {!set && setId !== 'new' && (
+          <div className="pb-body">
+            {error
+              ? <div className="pb-alert" role="alert">{error}</div>
+              : <p className="pb-loading">Loading…</p>}
+          </div>
         )}
       </div>
     </div>
