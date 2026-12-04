@@ -207,3 +207,41 @@ def test_render_item_native_uses_native_slipsheet(monkeypatch):
     assert titles == ["PRODUCED IN NATIVE FORMAT"]
     assert burns == []
     assert len(uploads) == 1
+
+
+def test_long_documents_are_rendered_one_page_at_a_time(monkeypatch):
+    """A 300-page email held as decoded RGB pages ran the 4 GiB worker out of
+    memory; pages must be stamped and written one by one."""
+    import gc
+    import weakref
+
+    from PIL import Image
+
+    from app.services import production_render as pr
+
+    alive = []
+
+    def fake_load(path):
+        img = Image.new("RGB", (1275, 1650), "white")
+        alive.append(weakref.ref(img))
+        return img
+
+    peak = 0
+    real_stamp = pr.stamp_page
+
+    def counting_stamp(img, bates_text, designation):
+        nonlocal peak
+        gc.collect()
+        peak = max(peak, sum(1 for r in alive if r() is not None))
+        return real_stamp(img, bates_text, designation)
+
+    monkeypatch.setattr(pr, "_load_page", fake_load)
+    monkeypatch.setattr(pr, "stamp_page", counting_stamp)
+    bates = [f"ACME{n:06d}" for n in range(1, 301)]
+    pdf = pr._pdf_from_pages(pr._endorsed_pages([f"p{n}" for n in range(300)], {}, bates, None))
+
+    import fitz
+    doc = fitz.open(stream=pdf, filetype="pdf")
+    assert doc.page_count == 300
+    assert round(doc[0].rect.width) == round(1275 / 150 * 72)  # same size as before
+    assert peak <= 2
