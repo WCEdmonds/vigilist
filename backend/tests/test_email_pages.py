@@ -105,3 +105,47 @@ def test_html_body_in_one_tall_block_is_laid_out_completely():
     html = f"<table><tr><td><div><p>{words}</p></div></td></tr></table>"
     text = _all_text(ep.render_email_pages(_email(email_body_html=html, text_content=words), []))
     assert "word0" in text and "word19999" in text
+
+
+# --- long unbroken runs ---------------------------------------------------------
+
+class _LongRunDoc:
+    email_body_html = None
+    email_from = "pat@acme.test"
+    email_to = "lee@acme.test"
+    email_cc = email_bcc = None
+    email_subject = "Coverage"
+    date_sent = date_received = None
+    file_type = "email"
+
+    def __init__(self, text):
+        self.text_content = text
+
+
+def test_comma_joined_list_is_not_clipped_at_the_page_edge():
+    from app.services.email_pages import render_email_pages
+
+    states = ",".join(["AL", "AR", "CT", "DE", "FL", "GA", "IA", "IL", "IN", "KY", "LA", "MA", "MD",
+                       "ME", "MI", "MN", "MO", "NC", "NE", "NH", "NJ", "NY", "OH", "PA", "RI",
+                       "SC", "TN", "VA", "VT", "WI", "WV"])
+    pages = render_email_pages(_LongRunDoc(f"Covered states: {states}. Thanks"), [])
+    assert pages.page_count == 1
+
+
+def test_a_long_unbroken_id_wraps_and_still_counts_as_present():
+    from app.services.email_pages import render_email_pages
+
+    uid = "040000008200e00074c5b7101a82e00800000000802d951ba886da010000" * 2
+    pages = render_email_pages(_LongRunDoc(f"UID:{uid}\nEnd"), [])
+    assert pages.page_count == 1
+
+
+def test_break_points_only_show_where_a_line_breaks():
+    import fitz
+
+    from app.services.email_pages import render_email_pages
+
+    pages = render_email_pages(_LongRunDoc("a,b,c and short"), [])
+    text = "".join(p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
+    assert "a,b,c and short" in text
+    assert all(ord(c) < 0x250 for c in text)  # no stray glyphs

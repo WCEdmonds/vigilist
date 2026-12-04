@@ -125,13 +125,31 @@ def _header_values(doc, attachment_names: list[str]) -> dict[str, str]:
     }
 
 
+# Optional break point (soft hyphen). MuPDF's Story never breaks inside a run
+# with no space, so "AL,AR,...,WV" or a long ID would run off the right edge
+# and be clipped (the word check then refuses the email). A soft hyphen is
+# drawn only where the line actually breaks; zero-width spaces and <wbr> are
+# not honoured (the former is even drawn as a stray glyph).
+SOFT_HYPHEN = "\u00ad"
+_BREAK_AFTER_PUNCT = re.compile(r"([,;:/=&?|])(?=\S)")
+_LONG_WORD = re.compile(r"(\w{30})(?=\w)")
+LONG_TOKEN = 30
+
+
+def _breakable(text: str) -> str:
+    """text with optional break points after joining punctuation and every
+    30 characters inside long words, so no line is wider than the page."""
+    return _LONG_WORD.sub(lambda m: m.group(1) + SOFT_HYPHEN,
+                          _BREAK_AFTER_PUNCT.sub(lambda m: m.group(1) + SOFT_HYPHEN, text))
+
+
 def _plain_paragraphs(text: str) -> str:
     """One top-level <p> per line: MuPDF's Story drops the part of a single
     block that doesn't fit on a page when it is nested (in a <div>/<pre>)."""
     out = []
     for line in (text or "").splitlines():
         lead = len(line) - len(line.lstrip(" "))
-        out.append(f'<p style="margin:0">{"&nbsp;" * lead}{html_lib.escape(line.lstrip(" ")) or "&nbsp;"}</p>')
+        out.append(f'<p style="margin:0">{"&nbsp;" * lead}{html_lib.escape(_breakable(line.lstrip(" "))) or "&nbsp;"}</p>')
     return "".join(out)
 
 
@@ -146,7 +164,7 @@ def email_html(doc, attachment_names: list[str], plain: bool = False) -> str:
         if not value and field != "subject":
             continue
         rows.append(f'<p id="hdr-{field}">'
-                    f"<b>{_LABELS[field]}</b> {html_lib.escape(value)}</p>")
+                    f"<b>{_LABELS[field]}</b> {html_lib.escape(_breakable(value))}</p>")
     rows.append('<hr id="hdr-end"/>')
     if doc.email_body_html and not plain:
         body = sanitize_body_html(doc.email_body_html)
@@ -199,9 +217,26 @@ def _tokens(text: str) -> Counter:
 
 
 def _missing_words(expected: str, pdf: bytes) -> int:
-    got = _tokens("".join(page.get_text() for page in fitz.open(stream=pdf, filetype="pdf")))
+    raw = "".join(page.get_text() for page in fitz.open(stream=pdf, filetype="pdf"))
+    raw = raw.replace(SOFT_HYPHEN, "")
+    got = _tokens(raw)
     want = _tokens(expected)
-    return sum(max(0, n - got[t]) for t, n in want.items())
+    # A long word broken across lines (see _breakable) extracts as pieces
+    # with a hyphen at the break; it is present when it appears whole once
+    # the breaks are removed.
+    flat = None
+    missing = 0
+    for t, n in want.items():
+        short = n - got[t]
+        if short <= 0:
+            continue
+        if len(t) > LONG_TOKEN:
+            if flat is None:
+                flat = re.sub(r"-?\s+", "", unicodedata.normalize("NFKC", raw).lower())
+            if flat.count(t) >= n:
+                continue
+        missing += short
+    return missing
 
 
 def _layout(html: str):
