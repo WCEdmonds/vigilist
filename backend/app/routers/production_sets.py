@@ -624,6 +624,7 @@ async def render_batch_handler(
 async def get_produced_pdf(
     set_id: int,
     document_id: UUID,
+    link: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -643,6 +644,8 @@ async def get_produced_pdf(
         item.output_path,
         response_disposition=f'attachment; filename="{item.bates_begin}.pdf"',
     )
+    if link:
+        return {"url": url}
     return RedirectResponse(url, status_code=307)
 
 
@@ -728,9 +731,13 @@ async def package_worker_handler(
 @router.get("/production-sets/{set_id}/package")
 async def download_package(
     set_id: int,
+    link: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    """307 to a signed URL, or with ?link=1 the URL as JSON. The browser must
+    navigate to it: a fetch() can't follow the redirect cross-origin to
+    Storage, and a multi-GB package can't be held in page memory."""
     ps = await _load_set(db, user, set_id)
     if ps.package_status != "packaged" or not ps.package_path:
         raise HTTPException(status_code=404, detail="Package not available")
@@ -738,4 +745,6 @@ async def download_package(
         ps.package_path,
         response_disposition=f'attachment; filename="{ps.prefix}_production.zip"',
     )
+    if link:
+        return {"url": url}
     return RedirectResponse(url, status_code=307)

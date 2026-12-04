@@ -1034,11 +1034,24 @@ async function authedBlob(url: string): Promise<Blob> {
   return res.blob();
 }
 
-export const fetchProducedPdf = (setId: number, documentId: string) =>
-  authedBlob(`/api/production-sets/${setId}/documents/${documentId}/pdf`);
+// Signed Storage links. The browser must navigate to them (startDownload):
+// fetch() can't follow the redirect cross-origin to Storage, and a
+// multi-GB package can't be held in page memory as a Blob.
+export const getProducedPdfLink = (setId: number, documentId: string) =>
+  request<{ url: string }>(`/api/production-sets/${setId}/documents/${documentId}/pdf?link=1`);
 
-export const fetchProductionPackage = (setId: number) =>
-  authedBlob(`/api/production-sets/${setId}/package`);
+export const getProductionPackageLink = (setId: number) =>
+  request<{ url: string }>(`/api/production-sets/${setId}/package?link=1`);
+
+/** Hand a signed URL to the browser's own downloader (streams to disk). */
+export function startDownload(url: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 
 // ── Ontology / entities ──
 
