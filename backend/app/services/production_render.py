@@ -64,11 +64,10 @@ async def render_item(db: AsyncSession, ps: ProductionSet,
     designation = item.designation or ps.designation
 
     if item.disposition == "withhold":
-        pages = [slip_sheet(item.bates_begin, designation)]
-        page_names = [item.bates_begin]
+        pages = iter([(item.bates_begin, slip_sheet(item.bates_begin, designation))])
     elif getattr(item, "produce_native", False):
-        pages = [slip_sheet(item.bates_begin, designation, title=NATIVE_SLIP_TITLE)]
-        page_names = [item.bates_begin]
+        pages = iter([(item.bates_begin,
+                       slip_sheet(item.bates_begin, designation, title=NATIVE_SLIP_TITLE))])
     else:
         reds_by_page: dict[int, list] = {}
         if item.disposition == "redact_in_part":
@@ -79,40 +78,70 @@ async def render_item(db: AsyncSession, ps: ProductionSet,
                 reds_by_page.setdefault(r.page_num, []).append(r)
         bates = page_bates_numbers(item.bates_begin, ps.prefix, ps.padding,
                                    item.pages or 1)
-        pages = []
-        page_names = []
-        for idx, raw_path in enumerate(doc.image_paths or [], start=1):
-            img = _load_page(raw_path)
-            if img is None:
-                continue
-            if reds_by_page.get(idx):
-                img = burn_page(img, reds_by_page[idx])
-            # guard drift between lock snapshot and current image count
-            bates_text = bates[min(idx, len(bates)) - 1]
-            pages.append(stamp_page(img, bates_text, designation))
-            page_names.append(bates_text)
-        if not pages:
-            raise RuntimeError(f"No readable page images for {doc.bates_begin}")
+        pages = _endorsed_pages(doc.image_paths or [], reds_by_page, bates, designation)
 
+    # One page at a time: a document's decoded pages are never all in memory
+    # at once (a 300-page email held as RGB images ran the worker out of
+    # memory). Each page is stamped, compressed and released.
     if getattr(ps, "image_format", "pdf") == "tiff":
         first_path: str | None = None
-        for page_bates, img in zip(page_names, pages):
+        for page_bates, img in pages:
             buf = io.BytesIO()
             img.convert("1").save(buf, format="TIFF", compression="group4")
             path = tiff_page_path(ps, page_bates)
             storage.upload_bytes(buf.getvalue(), path, "image/tiff")
             if first_path is None:
                 first_path = path
+        if first_path is None:
+            raise RuntimeError(f"No readable page images for {doc.bates_begin}")
         item.output_path = first_path
-        return first_path or ""
+        return first_path
 
-    buf = io.BytesIO()
-    pages[0].save(buf, format="PDF", save_all=True,
-                  append_images=pages[1:], resolution=150.0)
+    pdf = _pdf_from_pages(pages)
+    if pdf is None:
+        raise RuntimeError(f"No readable page images for {doc.bates_begin}")
     path = artifact_path(ps.production_id, ps.id, item.bates_begin)
-    storage.upload_bytes(buf.getvalue(), path, "application/pdf")
+    storage.upload_bytes(pdf, path, "application/pdf")
     item.output_path = path
     return path
+
+
+# Page size in the PDF: pixels at this resolution (as PIL's PDF writer used).
+PDF_RESOLUTION = 150.0
+PDF_JPEG_QUALITY = 85
+
+
+def _endorsed_pages(image_paths, reds_by_page, bates, designation):
+    """Yield (page Bates, burned + stamped page image), loading one at a time."""
+    for idx, raw_path in enumerate(image_paths, start=1):
+        img = _load_page(raw_path)
+        if img is None:
+            continue
+        if reds_by_page.get(idx):
+            img = burn_page(img, reds_by_page[idx])
+        # guard drift between lock snapshot and current image count
+        bates_text = bates[min(idx, len(bates)) - 1]
+        yield bates_text, stamp_page(img, bates_text, designation)
+
+
+def _pdf_from_pages(pages) -> bytes | None:
+    """A PDF with one JPEG page per image, built incrementally; None if empty."""
+    import fitz
+
+    out = fitz.open()
+    try:
+        for _bates, img in pages:
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=PDF_JPEG_QUALITY)
+            w, h = img.size
+            page = out.new_page(width=w / PDF_RESOLUTION * 72, height=h / PDF_RESOLUTION * 72)
+            page.insert_image(page.rect, stream=buf.getvalue())
+            del img, buf
+        if out.page_count == 0:
+            return None
+        return out.tobytes(garbage=3, deflate=True)
+    finally:
+        out.close()
 
 
 async def render_batch(db: AsyncSession, set_id: int, document_ids: list) -> int:
