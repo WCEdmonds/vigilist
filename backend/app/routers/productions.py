@@ -107,12 +107,19 @@ async def delete_production(
 ):
     """Delete a production. Owner only.
 
-    Cascades to all related rows (documents, access, queues, annotations,
-    etc.) via ondelete=CASCADE, and also wipes the production's files
-    from Firebase Storage (both raw uploads and converted images).
-    Finally re-syncs custom claims for the owner and anyone who had
-    shared access.
+    Database first, files second: the rows are deleted and committed, and only
+    then are the production's files removed from Storage. (Files used to go
+    first, so a failed database delete left a production whose documents had
+    no files.) Documents and matter-scoped tags have no ON DELETE CASCADE, so
+    they are deleted explicitly; every table under documents, and every other
+    production-keyed table, cascades in the database. Finally re-syncs custom
+    claims for the owner and anyone who had shared access.
     """
+    import asyncio
+
+    from sqlalchemy import delete as sa_delete
+
+    from app.models import Tag
     from app.services.storage import delete_prefix
 
     prod = await db.get(Production, production_id)
@@ -128,23 +135,30 @@ async def delete_production(
         select(ProductionAccess.user_id).where(ProductionAccess.production_id == production_id)
     )
     affected_user_ids = [row[0] for row in access_result.all()]
+    doc_count = (await db.execute(
+        select(func.count(Document.id)).where(Document.production_id == production_id)
+    )).scalar() or 0
 
-    # Delete all storage files first (raw uploads + converted images).
-    # Swallow errors here — we still want the DB delete to proceed
-    # even if storage cleanup is partial.
-    try:
-        delete_prefix(f"productions/{production_id}/")
-    except Exception:
-        pass
-
+    # Core deletes, not db.delete(prod): the ORM would try to detach the
+    # documents (set production_id NULL), which the NOT NULL column refuses.
+    await db.execute(sa_delete(Document).where(Document.production_id == production_id))
+    await db.execute(sa_delete(Tag).where(Tag.production_id == production_id))
+    db.expunge(prod)
+    await db.execute(sa_delete(Production).where(Production.id == production_id))
+    # Not keyed to the production: its audit rows cascade away with it.
     await log_action(
         db, user, "production_deleted", "production", str(production_id),
-        production_id=production_id,
-        details={"name": production_name},
+        production_id=None,
+        details={"production_id": production_id, "name": production_name, "documents": doc_count},
     )
-
-    await db.delete(prod)
     await db.commit()
+
+    # Only now remove the files. A failure here leaves orphaned files, never
+    # a production without its files.
+    try:
+        await asyncio.to_thread(delete_prefix, f"productions/{production_id}/")
+    except Exception:
+        logger.exception("Storage cleanup failed for deleted production %s", production_id)
 
     # Re-sync claims for the owner and anyone who had access
     await sync_user_claims(db, user)
