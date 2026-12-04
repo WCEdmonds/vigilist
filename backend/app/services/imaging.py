@@ -21,6 +21,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.orm import undefer
 
 from app.models import Document, Redaction
 from app.services.email_pages import render_email_pages
@@ -96,7 +97,9 @@ async def image_document(db, doc_id: UUID) -> None:
     only for documents that must not be imaged."""
     from app.services.ingest_pdf import _ocr_jpeg
 
-    doc = await db.get(Document, doc_id)
+    # build_pages runs in a thread, where a lazy load can't reach the async
+    # session: load the deferred email body (rendered into email pages) now.
+    doc = await db.get(Document, doc_id, options=[undefer(Document.email_body_html)])
     if doc is None:
         return
     if doc.image_paths:
