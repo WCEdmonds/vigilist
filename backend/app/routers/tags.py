@@ -397,7 +397,7 @@ async def bulk_tag_by_query(
     skipped = len(plan.coded) - len(override_ids) if override else 0
     overridden = await bt.apply_plan(db, plan, tag.id, user.id, override, override_ids)
 
-    criteria = (body.query.model_dump() if body.query is not None
+    criteria = (body.query.model_dump(mode="json") if body.query is not None
                 else {"doc_ids": [str(d) for d in body.doc_ids]})
     for pid in sorted(productions):
         in_prod = {d for d, p in targets.items() if p == pid}
