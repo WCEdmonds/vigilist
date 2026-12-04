@@ -361,7 +361,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
       return (
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
           <div style={{ padding: '4px var(--space-3)', fontSize: 'var(--text-xs)', color: 'var(--color-neutral-500)' }}>
-            Word, Excel and PowerPoint files can't be redacted yet — withhold or produce in full.
+            This file type can't be imaged or redacted. It is produced natively, or withheld.
           </div>
           {viewer}
         </div>

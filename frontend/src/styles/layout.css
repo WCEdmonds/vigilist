@@ -1693,6 +1693,19 @@ button.filter-chip .remove,
   box-shadow: inset 3px 0 0 var(--color-warning-400);
   color: var(--color-neutral-700);
 }
+.pb-callout-info {
+  display: block;
+  background: var(--color-neutral-50);
+  box-shadow: inset 3px 0 0 var(--color-neutral-300);
+  color: var(--color-neutral-700);
+}
+.pb-callout-info summary {
+  cursor: pointer;
+}
+.pb-callout-info .pb-conflict-list {
+  margin-top: var(--space-2);
+  border-left-color: var(--color-neutral-200);
+}
 .pb-callout-ok {
   background: var(--color-success-50);
   box-shadow: inset 3px 0 0 var(--color-success-500);

@@ -218,6 +218,37 @@ def test_package_native_document(monkeypatch):
     assert "NATIVES" in dat and "SMITH000001.xlsx" in dat
 
 
+def test_package_auto_native_document(monkeypatch):
+    """A presentation that couldn't be imaged ships in NATIVES even though the
+    set chose no native file types."""
+    d1 = uuid4()
+    items = [FakeItem(d1, "SMITH000001", "SMITH000001", 1, "produce",
+                      produce_native=True, sort_order=1)]
+    docs = [FakeDoc(d1, native_path="productions/1/attachments/x/deck.pptx", file_type="pptx",
+                    file_name="deck.pptx")]
+    ps = FakePS()
+    captured = {}
+
+    def fake_download(path):
+        return b"PPTXBYTES" if path.endswith(".pptx") else b"%PDF-fake"
+
+    monkeypatch.setattr(pe.storage, "get_download_bytes", fake_download)
+    monkeypatch.setattr(pe.storage, "upload_file", _capture_upload(captured))
+    db = FakeSession(
+        get_objects={("ProductionSet", 1): ps},
+        responders=[
+            ("FROM production_set_items", FakeResult(items=items)),
+            ("FROM documents", FakeResult(items=docs)),
+        ],
+    )
+    asyncio.run(pe.package_set(db, 1))
+    assert ps.package_status == "packaged"
+    zf = zipfile.ZipFile(io.BytesIO(captured["zip"]))
+    assert zf.read("VOL001/NATIVES/SMITH000001.pptx") == b"PPTXBYTES"
+    dat = zf.read("DATA/SMITH.dat").decode("utf-8-sig")
+    assert "SMITH000001.pptx" in dat
+
+
 def test_package_tiff_pages_and_paged_opt(monkeypatch):
     d1 = uuid4()
     items = [FakeItem(d1, "SMITH000001", "SMITH000002", 2, "produce", sort_order=1)]

@@ -56,7 +56,16 @@ def test_imaging_kind_table():
     att = dict(file_type="pdf", family_id="ACME 1")
     assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/budget.pdf", **att)) == "pdf"
     assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/scan.PNG", **att)) == "image"
-    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/budget.xlsx", **att)) is None
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/budget.xlsx", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/memo.DOCX", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/memo.doc", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/memo.rtf", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/deck.pptx", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/deck.ppt", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/deck.odp", **att)) == "office"
+    assert im.imaging_kind(_doc(native_path="productions/4/attachments/x/a.zip", **att)) is None
+    assert im.native_first(_doc(native_path="productions/4/attachments/x/budget.xlsx", **att))
+    assert not im.native_first(_doc(native_path="productions/4/attachments/x/memo.docx", **att))
     assert im.imaging_kind(_doc(image_paths=["productions/4/converted/a.jpg"])) is None
     assert im.imaging_kind(_doc(file_type="pdf", native_path=None)) is None
 
@@ -78,6 +87,38 @@ def test_build_pages_pdf_uses_native_pages(sink, monkeypatch):
                bates_begin="ACME 000004 -0001 .0001")
     images, ocrs, count, regions = im.build_pages(doc, "pdf", [], ocr_fn=_ocr)
     assert count == 3 and len(images) == 3 and regions is None
+
+
+def test_build_pages_office_converts_then_renders_pdf(sink, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(im, "get_download_bytes", lambda path: b"PK fake docx")
+
+    def fake_convert(data, ext, name=None):
+        seen["args"] = (data, ext)
+        return _pdf(2)
+
+    monkeypatch.setattr(im, "convert_to_pdf", fake_convert)
+    doc = _doc(file_type="docx", native_path="productions/4/attachments/x/Memo.DOCX",
+               bates_begin="ACME 000004 -0001 .0003")
+    images, ocrs, count, regions = im.build_pages(doc, "office", [], ocr_fn=_ocr)
+    assert seen["args"] == (b"PK fake docx", ".docx")
+    assert count == 2 and len(images) == 2 and regions is None
+
+
+def test_image_document_records_office_conversion_failure(monkeypatch):
+    from app.services.office_convert import OfficeConversionError
+
+    doc = _doc(file_type="pptx", native_path="productions/4/attachments/x/deck.pptx")
+    monkeypatch.setattr(im, "get_download_bytes", lambda path: b"x")
+
+    def refuse(data, ext, name=None):
+        raise OfficeConversionError("the file is password-protected")
+
+    monkeypatch.setattr(im, "convert_to_pdf", refuse)
+    asyncio.run(im.image_document(_session(doc), doc.id))
+    assert doc.imaging_status == "failed"
+    assert doc.imaging_error == "the file is password-protected"
+    assert not doc.image_paths
 
 
 def test_build_pages_multiframe_tiff(sink, monkeypatch):

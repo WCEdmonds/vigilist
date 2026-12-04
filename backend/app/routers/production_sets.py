@@ -40,7 +40,7 @@ from app.services.oidc import verify_cloud_tasks_request
 from app.services.privilege import effective_disposition
 from app.services.production_export import compute_manifest, package_set
 from app.services.production_render import finalize_if_complete, render_batch
-from app.services.production_validation import NON_OVERRIDABLE, compute_conflicts
+from app.services.production_validation import NON_OVERRIDABLE, chosen_native, compute_conflicts
 from app.services.redaction_drift import drift_message, redaction_drift
 from app.services.storage import delete_prefix, get_signed_url
 from app.services.production_numbering import (
@@ -380,11 +380,18 @@ async def lock_production_set(
     conflicts = await compute_conflicts(db, ps, doc_ids)
     blocking = sum(len(conflicts.get(k) or []) for k in NON_OVERRIDABLE)
     if blocking:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Prepare pages for {blocking} document{'' if blocking == 1 else 's'} before locking")
+        parts = []
+        if conflicts.get("needs_pages"):
+            n = len(conflicts["needs_pages"])
+            parts.append(f"Prepare pages for {n} document{'' if n == 1 else 's'} before locking")
+        if conflicts.get("no_images"):
+            n = len(conflicts["no_images"])
+            parts.append(f"{n} document{' has' if n == 1 else 's have'} no page images "
+                         "and can't be produced natively")
+        raise HTTPException(status_code=409, detail="; ".join(parts))
     if conflicts["total"]:
-        counts = {k: len(v) for k, v in conflicts.items() if k != "total"}
+        counts = {k: len(v) for k, v in conflicts.items()
+                  if k != "total" and k != "auto_native"}
         if not (body and body.override_conflicts):
             summary = ", ".join(f"{k}={v}" for k, v in counts.items())
             raise HTTPException(
@@ -428,6 +435,7 @@ async def lock_production_set(
     )).all()
     red_counts = {r[0]: r[1] for r in red_rows}
 
+    auto_native = {c["document_id"] for c in conflicts.get("auto_native") or []}
     members: list[MemberInfo] = []
     meta: dict = {}  # document_id -> (disposition, pages, produce_native)
     for (did, control, family_id, custodian, date_sent, date_received,
@@ -438,10 +446,13 @@ async def lock_production_set(
             override=override,
         ) or "produce"
         # Native production: produce-disposition docs of the set's chosen file
-        # types ship as native files; their image counterpart is one slip-sheet.
+        # types ship as native files, and so does anything validation found
+        # can't be imaged (never one with redactions); their image
+        # counterpart is one slip-sheet.
         produce_native = bool(
             disposition == "produce" and native_path
-            and file_type in (ps.native_file_types or [])
+            and (chosen_native(file_type, native_path, ps.native_file_types)
+                 or str(did) in auto_native)
         )
         pages = 1 if produce_native else pages_for(disposition, page_count or 1)
         meta[did] = (disposition, pages, produce_native)

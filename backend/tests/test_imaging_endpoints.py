@@ -80,11 +80,11 @@ def test_stale_running_job_is_requeued(monkeypatch):
 
 
 @pytest.mark.parametrize("doc_kw,redactions,status", [
-    (dict(file_type="xlsx", native_path="productions/4/attachments/x/b.xlsx", family_id="ACME 0"), 0, 422),
+    (dict(file_type="zip", native_path="productions/4/attachments/x/b.zip", family_id="ACME 0"), 0, 422),
     (dict(image_paths=["productions/4/converted/a.jpg"]), 0, 422),
     ({}, 3, 409),
 ])
-def test_prepare_single_rejects_office_imaged_and_redacted(monkeypatch, doc_kw, redactions, status):
+def test_prepare_single_rejects_unsupported_imaged_and_redacted(monkeypatch, doc_kw, redactions, status):
     state = _patch(monkeypatch)
     doc = _doc(**doc_kw)
     with pytest.raises(HTTPException) as exc:
@@ -104,7 +104,7 @@ def test_prepare_bulk_counts_and_skips(monkeypatch):
     todo = _doc()
     imaged = _doc(image_paths=["productions/4/converted/a.jpg"])
     queued = _doc(imaging_status="queued", imaging_requested_at=datetime.now(timezone.utc))
-    office = _doc(file_type="xlsx", native_path="productions/4/attachments/x/b.xlsx", family_id="ACME 0")
+    office = _doc(file_type="zip", native_path="productions/4/attachments/x/b.zip", family_id="ACME 0")
     redacted = _doc()
     docs = [todo, imaged, queued, office, redacted]
     state = _patch(monkeypatch, matched={d.id: 4 for d in docs})

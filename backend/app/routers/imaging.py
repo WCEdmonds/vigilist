@@ -94,7 +94,7 @@ async def prepare_pages(
     if doc.image_paths:
         raise HTTPException(status_code=422, detail="Already has page images")
     if imaging_kind(doc) is None:
-        raise HTTPException(status_code=422, detail="Word, Excel and PowerPoint files can't be imaged yet")
+        raise HTTPException(status_code=422, detail="This file type can't be imaged; it will be produced natively")
     if _in_progress(doc):
         return {"imaging_status": doc.imaging_status}
 

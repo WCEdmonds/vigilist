@@ -95,7 +95,7 @@ export interface DocumentDetail {
   /** Imaging for redaction: queued | running | done | failed (null = never). */
   imaging_status?: ImagingStatus | null;
   imaging_error?: string | null;
-  /** Can be imaged now (email, PDF or image without pages). */
+  /** Can be imaged now (email, PDF, image or Office file without pages). */
   imageable?: boolean;
   image_count?: number;
 }
