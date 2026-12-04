@@ -12,7 +12,6 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -211,10 +210,13 @@ async def package_set(db: AsyncSession, set_id: int) -> None:
         tiff_mode = getattr(ps, "image_format", "pdf") == "tiff"
         max_bytes = (ps.volume_max_mb * 1024 * 1024) if ps.volume_max_mb else None
 
-        tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
-        tmp_path = tmp.name
-        tmp.close()
-        try:
+        path = package_path_for(ps)
+        # Release the connection for the minutes of downloading and zipping
+        # (Neon kills connections idle inside a transaction).
+        await db.commit()
+        # Streamed straight to Storage: a multi-GB package fits neither in the
+        # worker's memory nor in Cloud Run's in-memory /tmp.
+        with storage.open_upload_stream(path, "application/zip") as out:
             hashes: dict = {}
             doc_paths: dict = {}
             opt_docs: list = []    # pdf mode: (bates, vol, path, pages)
@@ -232,7 +234,7 @@ async def package_set(db: AsyncSession, set_id: int) -> None:
                 return label
 
             vol = next_volume()
-            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
                 for item in items:
                     if not item.output_path:
                         raise RuntimeError(
@@ -300,18 +302,19 @@ async def package_set(db: AsyncSession, set_id: int) -> None:
                     if tiff_mode:
                         pages_paths = []
                         for page_bates, blob in page_blobs:
-                            zf.writestr(f"{vol}/IMAGES/{page_bates}.tif", blob)
+                            zf.writestr(f"{vol}/IMAGES/{page_bates}.tif", blob, compress_type=zipfile.ZIP_STORED)
                             pages_paths.append(
                                 (page_bates, f".\\{vol}\\IMAGES\\{page_bates}.tif"))
                         opt_paged.append((vol, pages_paths))
                     else:
-                        zf.writestr(f"{vol}/PDFS/{item.bates_begin}.pdf", pdf)
+                        zf.writestr(f"{vol}/PDFS/{item.bates_begin}.pdf", pdf, compress_type=zipfile.ZIP_STORED)
                         opt_docs.append(
                             (item.bates_begin, vol,
                              f".\\{vol}\\PDFS\\{item.bates_begin}.pdf",
                              item.pages or 0))
                     if native_blob is not None:
-                        zf.writestr(f"{vol}/NATIVES/{native_name}", native_blob)
+                        zf.writestr(f"{vol}/NATIVES/{native_name}", native_blob,
+                                    compress_type=zipfile.ZIP_STORED)
                         info["nativelink"] = f".\\{vol}\\NATIVES\\{native_name}"
                     if text_blob is not None:
                         zf.writestr(f"{vol}/TEXT/{item.bates_begin}.txt", text_blob)
@@ -328,13 +331,6 @@ async def package_set(db: AsyncSession, set_id: int) -> None:
                 manifest = compute_manifest(ps, items, hashes, volumes=volumes)
                 zf.writestr("manifest.json",
                             json.dumps(manifest, indent=2).encode("utf-8"))
-            path = package_path_for(ps)
-            storage.upload_file(tmp_path, path, "application/zip")
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
         ps.package_status = "packaged"
         ps.package_error = None
         ps.package_path = path

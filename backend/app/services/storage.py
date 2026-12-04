@@ -1,5 +1,6 @@
 """Firebase Storage helper functions."""
 
+import contextlib
 import datetime
 import logging
 import os
@@ -130,6 +131,40 @@ def upload_file(local_path: str, remote_path: str, content_type: str | None = No
     blob = bucket.blob(remote_path)
     blob.upload_from_filename(local_path, content_type=content_type)
     return remote_path
+
+
+# Resumable-upload chunk: the most a streamed upload holds in memory.
+UPLOAD_STREAM_CHUNK = 32 * 1024 * 1024
+
+
+class _WriteOnly:
+    """write()/flush() only. zipfile treats a stream without tell() as
+    unseekable and writes data descriptors instead of seeking back, which a
+    resumable upload can't do."""
+
+    def __init__(self, f):
+        self._f = f
+
+    def write(self, b) -> int:
+        return self._f.write(b)
+
+    def flush(self) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def open_upload_stream(remote_path: str, content_type: str | None = None):
+    """A write-only stream that uploads to remote_path as it is written, in
+    UPLOAD_STREAM_CHUNK pieces; the object appears when the block exits
+    without error. For outputs too large to hold in memory or in Cloud Run's
+    in-memory /tmp."""
+    blob = get_bucket().blob(remote_path)
+    writer = blob.open("wb", content_type=content_type, chunk_size=UPLOAD_STREAM_CHUNK,
+                       ignore_flush=True)
+    # Closed (finalised) only on success: on error the unfinished resumable
+    # session simply expires and no partial object is created.
+    yield _WriteOnly(writer)
+    writer.close()
 
 
 def upload_bytes(data: bytes, remote_path: str, content_type: str | None = None) -> str:
