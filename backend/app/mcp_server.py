@@ -35,7 +35,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.dependencies import get_accessible_production_ids, get_user_role_for_production
-from app.models import Document, DocumentTag, Production, Redaction, Tag, User
+from app.models import (Document, DocumentTag, Production, ProductionSet, ProductionSetItem,
+                        Redaction, Tag, User)
 from app.services import bulk_tagging as bt
 from app.services import oauth as o
 from app.services.audit import log_action
@@ -149,6 +150,12 @@ never cite, quote or describe it in anything intended for opposing counsel or \
 the court - flag it to the user instead. A document with disposition \
 "redact_in_part" was produced with redactions: quote only the produced text \
 (get_document with as_produced=true), never the redacted passages.
+- Bates numbers: bates_begin/bates_end are Vigilist's internal control numbers. \
+When a document was produced, produced_as lists the production set(s) and the \
+Bates range stamped on the produced pages (e.g. ACME000123-ACME000130). In \
+anything served on the other side, cite the produced numbers from produced_as, \
+not the internal ones; list_productions gives each production's full range. \
+get_document also accepts a produced Bates number (or any page inside a range).
 - apply_tags / remove_tags change the matter's review coding, which the whole \
 team sees. Only tag when the user asked you to, and tell them exactly what you tagged.
 """
@@ -223,6 +230,36 @@ def create_mcp_server() -> FastMCP:
             } for t in tags]}
 
     @mcp.tool(annotations=READ_ONLY)
+    async def list_productions(
+        ctx: Context,
+        matter_id: Annotated[int, Field(description="Matter id from list_matters.")],
+    ) -> dict[str, Any]:
+        """The matter's outgoing production sets: name, status, Bates prefix and
+        the first and last Bates number stamped, with document and page counts.
+        Only locked sets have Bates numbers. Cite these produced numbers in
+        anything served on the other side."""
+        ident = _identity(ctx)
+        async with session_factory() as db:
+            await _open_matter(db, ident, matter_id)
+            rows = (await db.execute(
+                select(ProductionSet.id, ProductionSet.name, ProductionSet.status, ProductionSet.prefix,
+                       ProductionSet.render_status, ProductionSet.package_status,
+                       func.count(ProductionSetItem.id), func.min(ProductionSetItem.bates_begin),
+                       func.max(ProductionSetItem.bates_end), func.sum(ProductionSetItem.pages))
+                .outerjoin(ProductionSetItem, ProductionSetItem.production_set_id == ProductionSet.id)
+                .where(ProductionSet.production_id == matter_id)
+                .group_by(ProductionSet.id)
+                .order_by(ProductionSet.id)
+            )).all()
+            await db.commit()
+        return {"productions": [{
+            "production_set_id": sid, "name": name, "status": status, "prefix": prefix,
+            "render_status": render, "package_status": package,
+            "document_count": n, "bates_first": first, "bates_last": last,
+            "page_count": int(pages or 0) if first else None,
+        } for sid, name, status, prefix, render, package, n, first, last, pages in rows]}
+
+    @mcp.tool(annotations=READ_ONLY)
     async def search_documents(
         ctx: Context,
         matter_id: Annotated[int, Field(description="Matter id from list_matters.")],
@@ -291,6 +328,7 @@ def create_mcp_server() -> FastMCP:
             ids = [r["id"] for r in results]
             docs = await _load_docs(db, ids)
             priv = await privilege_info(db, ids)
+            produced = await produced_numbers(db, ids)
             hits = []
             for r in results:
                 d = docs.get(r["id"])
@@ -298,6 +336,7 @@ def create_mcp_server() -> FastMCP:
                     continue
                 hits.append({
                     **_doc_brief(d),
+                    "produced_as": produced.get(d.id, []),
                     "snippet": _plain_snippet(r.get("snippet")),
                     **priv[d.id],
                 })
@@ -315,8 +354,8 @@ def create_mcp_server() -> FastMCP:
         ctx: Context,
         matter_id: Annotated[int, Field(description="Matter id from list_matters.")],
         document: Annotated[str, Field(description=(
-            "The document's Bates/control number (e.g. ACME000123; a page number "
-            "inside a document's Bates range also works) or its document_id."))],
+            "The document's Bates/control number, its produced Bates number "
+            "(e.g. ACME000123; a page inside a Bates range also works) or its document_id."))],
         max_chars: Annotated[int, Field(ge=1000, le=MAX_TEXT_CHARS,
                                         description="Most text characters to return.")] = DEFAULT_TEXT_CHARS,
         offset: Annotated[int, Field(ge=0, description=(
@@ -335,6 +374,7 @@ def create_mcp_server() -> FastMCP:
             if doc is None:
                 raise ToolError(f"No document '{document}' in matter {matter_id}.")
             priv = (await privilege_info(db, [doc.id]))[doc.id]
+            produced_as = (await produced_numbers(db, [doc.id])).get(doc.id, [])
             tag_names = (await db.execute(
                 select(Tag.name).join(DocumentTag, DocumentTag.tag_id == Tag.id)
                 .where(DocumentTag.document_id == doc.id).order_by(Tag.name)
@@ -358,6 +398,7 @@ def create_mcp_server() -> FastMCP:
         end = offset + len(chunk)
         out = {
             **_doc_brief(doc),
+            "produced_as": produced_as,
             "email_to": doc.email_to, "email_cc": doc.email_cc, "email_bcc": doc.email_bcc,
             "date_sent": _iso(doc.date_sent), "date_received": _iso(doc.date_received),
             "date_created": _iso(doc.date_created), "date_modified": _iso(doc.date_modified),
@@ -401,7 +442,9 @@ def create_mcp_server() -> FastMCP:
                     .order_by(Document.bates_begin)
                 )).scalars().all()
                 priv = await privilege_info(db, [r.id for r in rows])
-                return [{**_doc_brief(r), **priv[r.id], "is_this_document": r.id == doc.id}
+                produced = await produced_numbers(db, [r.id for r in rows])
+                return [{**_doc_brief(r), "produced_as": produced.get(r.id, []), **priv[r.id],
+                         "is_this_document": r.id == doc.id}
                         for r in rows]
 
             family = await members(Document.family_id, doc.family_id)
@@ -663,6 +706,67 @@ async def privilege_info(db, doc_ids) -> dict:
     return out
 
 
+async def produced_numbers(db, doc_ids) -> dict:
+    """{doc_id: [{production, status, bates_begin, bates_end, disposition,
+    produced_natively}]} for every production set that assigned the document
+    Bates numbers (sets get numbers when they are locked)."""
+    doc_ids = list(doc_ids)
+    if not doc_ids:
+        return {}
+    rows = (await db.execute(
+        select(ProductionSetItem.document_id, ProductionSet.name, ProductionSet.status,
+               ProductionSetItem.bates_begin, ProductionSetItem.bates_end,
+               ProductionSetItem.disposition, ProductionSetItem.produce_native)
+        .join(ProductionSet, ProductionSet.id == ProductionSetItem.production_set_id)
+        .where(ids_match(ProductionSetItem.document_id, doc_ids),
+               ProductionSetItem.bates_begin.isnot(None))
+        .order_by(ProductionSet.id)
+    )).all()
+    out: dict = {}
+    for did, name, status, begin, end, disposition, native in rows:
+        out.setdefault(did, []).append({
+            "production": name, "status": status, "bates_begin": begin, "bates_end": end,
+            "disposition": disposition, "produced_natively": bool(native)})
+    return out
+
+
+_PRODUCED_REF = re.compile(r"([A-Za-z_ -]*?)[\s_-]*(\d+)")
+
+
+async def _resolve_produced(db, matter_id: int, ref: str):
+    """A document of this matter by a Bates number stamped in one of its
+    production sets: exact (ignoring spacing/case) or a page inside a range."""
+    in_sets = (ProductionSet.production_id == matter_id, Document.production_id == matter_id)
+    compact = _compact(ref)
+    doc = (await db.execute(
+        select(Document)
+        .join(ProductionSetItem, ProductionSetItem.document_id == Document.id)
+        .join(ProductionSet, ProductionSet.id == ProductionSetItem.production_set_id)
+        .where(*in_sets, func.upper(func.regexp_replace(
+            ProductionSetItem.bates_begin, r"[\s_.-]+", "", "g")) == compact)
+        .limit(1)
+    )).scalars().first()
+    if doc is not None:
+        return doc
+    m = _PRODUCED_REF.fullmatch(ref.strip())
+    if not m:
+        return None
+    prefix, digits = m.group(1).strip().upper(), m.group(2)
+    probe = f"{prefix}{digits}"
+    rows = (await db.execute(
+        select(Document, ProductionSetItem.bates_begin)
+        .join(ProductionSetItem, ProductionSetItem.document_id == Document.id)
+        .join(ProductionSet, ProductionSet.id == ProductionSetItem.production_set_id)
+        .where(*in_sets, ProductionSetItem.bates_begin <= probe, ProductionSetItem.bates_end >= probe)
+        .limit(5)
+    )).all()
+    for doc, begin in rows:
+        b = re.fullmatch(r"(.*?)(\d+)", begin or "")
+        if b and b.group(1) == prefix and len(b.group(2)) == len(digits):
+            return doc
+    return None
+
+
 def _compact(ref: str) -> str:
     return re.sub(r"[\s_.-]+", "", ref).upper()
 
@@ -696,6 +800,9 @@ async def resolve_document(db, matter_id: int, ref: str):
     )).scalars().first()
     if doc is not None:
         return doc
+    produced = await _resolve_produced(db, matter_id, ref)
+    if produced is not None:
+        return produced
     # A page inside a document's range: same prefix, zero-padded number.
     m = re.fullmatch(r"(.*?)(\d+)", ref)
     if not m:

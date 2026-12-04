@@ -30,6 +30,7 @@ async def _cleanup(db):
     await db.execute(text("DELETE FROM oauth_clients WHERE client_name = :n"), {"n": CLIENT_NAME})
     await db.execute(text("DELETE FROM audit_logs WHERE user_id = ANY(:u)"), ids)
     prods = "(SELECT id FROM productions WHERE name LIKE 'Acme MCP %')"
+    await db.execute(text(f"DELETE FROM production_sets WHERE production_id IN {prods}"))
     await db.execute(text(f"DELETE FROM documents WHERE production_id IN {prods}"))
     await db.execute(text(f"DELETE FROM tags WHERE production_id IN {prods}"))
     await db.execute(text(f"DELETE FROM audit_logs WHERE production_id IN {prods}"))
@@ -559,5 +560,52 @@ def test_tagging(monkeypatch):
         _, err = await h.call(c, rtok["access_token"], "remove_tags",
                               {"matter_id": pid, "documents": ["ACME000003"], "tag": "Acme Hot"})
         assert err and "read-only" in err
+
+    run(monkeypatch, body)
+
+
+def test_produced_bates_numbers(monkeypatch):
+    """Documents carry the Bates numbers a locked production set stamped
+    (produced_as); get_document resolves a produced number, including a page
+    inside a range; list_productions gives the set's first/last number."""
+    async def body(h, c, seed):
+        from app.models import ProductionSet, ProductionSetItem
+        async with h.Session() as db:
+            ps = ProductionSet(production_id=seed["prod"], name="Acme Vol 1", status="locked",
+                               prefix="PROD", padding=6, start_number=1, created_by=OWNER)
+            db.add(ps)
+            await db.flush()
+            db.add_all([
+                ProductionSetItem(production_set_id=ps.id, document_id=seed["parent"].id, sort_order=1,
+                                  bates_begin="PROD000001", bates_end="PROD000002", pages=2,
+                                  disposition="produce"),
+                ProductionSetItem(production_set_id=ps.id, document_id=seed["ranged"].id, sort_order=2,
+                                  bates_begin="PROD000003", bates_end="PROD000008", pages=6,
+                                  disposition="produce"),
+            ])
+            await db.commit()
+        _, tok = await h.connect(c)
+        token = tok["access_token"]
+
+        data, err = await h.call(c, token, "list_productions", {"matter_id": seed["prod"]})
+        assert err is None, err
+        (p,) = data["productions"]
+        assert (p["name"], p["bates_first"], p["bates_last"], p["document_count"], p["page_count"]) == \
+            ("Acme Vol 1", "PROD000001", "PROD000008", 2, 8)
+
+        data, err = await h.call(c, token, "get_document", {"matter_id": seed["prod"], "document": "prod 000005"})
+        assert err is None, err
+        assert data["bates_begin"] == "ACME000004"
+        assert data["produced_as"][0]["bates_begin"] == "PROD000003"
+        assert data["produced_as"][0]["bates_end"] == "PROD000008"
+
+        _, err = await h.call(c, token, "get_document", {"matter_id": seed["prod"], "document": "PROD000009"})
+        assert err and "No document" in err
+
+        data, err = await h.call(c, token, "search_documents",
+                                 {"matter_id": seed["prod"], "query": "rocket skates", "mode": "keyword"})
+        by_bates = {hit["bates_begin"]: hit for hit in data["results"]}
+        assert by_bates["ACME000001"]["produced_as"][0]["bates_begin"] == "PROD000001"
+        assert by_bates["ACME000003"]["produced_as"] == []
 
     run(monkeypatch, body)

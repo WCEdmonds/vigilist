@@ -116,9 +116,10 @@ def test_mcp_without_token_is_401_with_resource_metadata():
 def test_tool_annotations():
     from app.mcp_server import create_mcp_server
     tools = {t.name: t for t in asyncio.run(create_mcp_server().list_tools())}
-    assert set(tools) == {"list_matters", "list_tags", "search_documents", "get_document",
-                          "get_family", "apply_tags", "remove_tags"}
-    for name in ("list_matters", "list_tags", "search_documents", "get_document", "get_family"):
+    assert set(tools) == {"list_matters", "list_tags", "list_productions", "search_documents",
+                          "get_document", "get_family", "apply_tags", "remove_tags"}
+    for name in ("list_matters", "list_tags", "list_productions", "search_documents", "get_document",
+                 "get_family"):
         assert tools[name].annotations.readOnlyHint is True
     assert tools["apply_tags"].annotations.readOnlyHint is False
     assert tools["remove_tags"].annotations.readOnlyHint is False
