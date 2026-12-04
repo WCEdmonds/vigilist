@@ -136,9 +136,26 @@ _LONG_WORD = re.compile(r"(\w{30})(?=\w)")
 LONG_TOKEN = 30
 
 
+# Characters outside the Basic Multilingual Plane (emoji) have no glyph in the
+# page font: MuPDF draws a wrong character (U+1F525 came out as U+1F60, a
+# Greek letter that then fused with the next word). Name them instead.
+_ASTRAL = re.compile("[𐀀-􏿿]")
+
+
+def _emoji_name(m: re.Match) -> str:
+    name = unicodedata.name(m.group(0), "")
+    return f"[{name.lower()}]" if name else "[symbol]"
+
+
+def _renderable(text: str) -> str:
+    """text with emoji replaced by a bracketed name, e.g. [fire]."""
+    return _ASTRAL.sub(_emoji_name, text)
+
+
 def _breakable(text: str) -> str:
     """text with optional break points after joining punctuation and every
     30 characters inside long words, so no line is wider than the page."""
+    text = _renderable(text)
     return _LONG_WORD.sub(lambda m: m.group(1) + SOFT_HYPHEN,
                           _BREAK_AFTER_PUNCT.sub(lambda m: m.group(1) + SOFT_HYPHEN, text))
 

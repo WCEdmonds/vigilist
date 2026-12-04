@@ -149,3 +149,15 @@ def test_break_points_only_show_where_a_line_breaks():
     text = "".join(p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
     assert "a,b,c and short" in text
     assert all(ord(c) < 0x250 for c in text)  # no stray glyphs
+
+
+def test_emoji_become_named_placeholders_and_no_word_is_lost():
+    import fitz
+
+    from app.services.email_pages import render_email_pages
+
+    pages = render_email_pages(_LongRunDoc("🔥Your team has sent 71 messages"), [])
+    import unicodedata
+
+    text = "".join(p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
+    assert "[fire]Your team has sent 71 messages" in unicodedata.normalize("NFKC", text)
