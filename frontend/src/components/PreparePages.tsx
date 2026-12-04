@@ -14,7 +14,7 @@ const POLL_MS = 3000;
 const GIVE_UP_MS = 10 * 60 * 1000;
 
 /**
- * Turn an imageless email, PDF or image into page images so it can be
+ * Turn an imageless email, PDF, image or Office file into page images so it can be
  * redacted. Imaging runs on the server; this polls until it finishes.
  */
 export default function PreparePages({ doc, onReady, onDismiss }: Props) {

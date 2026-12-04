@@ -140,7 +140,7 @@ class Document(Base):
     imaging_status = Column(String(20), nullable=True)
     imaging_error = Column(String(500), nullable=True)
     imaging_requested_at = Column(DateTime(timezone=True), nullable=True)
-    imaged_from = Column(String(20), nullable=True)  # email | pdf | image
+    imaged_from = Column(String(20), nullable=True)  # email | pdf | image | office
     # Emails: page-1 box of each header line, {field: {page, x, y, w, h}} in
     # 0-100 page percentages; blanks load-file fields a redaction covers.
     header_regions = Column(JSONB, nullable=True)

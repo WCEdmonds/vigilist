@@ -24,9 +24,9 @@ interface Props {
 const CONFLICT_LABELS: Record<string, string> = {
   qc_pending: 'Redaction QC not approved',
   privilege_produce: 'Privileged document would be produced unredacted',
-  no_images: "No page images — Word/Excel/PowerPoint can't be imaged yet",
+  no_images: 'No page images, and it can\'t be produced natively',
   received_document: 'Received from another party',
-  needs_pages: 'Needs pages prepared (email/PDF/image)',
+  needs_pages: 'Needs pages prepared',
   redactions_overridden: 'Has redactions but set to Produce (would ship unredacted)',
   attachment_names_redacted: 'Attachment names are redacted on the parent email, but this attachment ships its filename',
 };
@@ -169,7 +169,8 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     });
     setSet(s);
     setValidation({ qc_pending: [], privilege_produce: [], no_images: [], received_document: [],
-                    needs_pages: [], redactions_overridden: [], attachment_names_redacted: [], total: 0 });
+                    needs_pages: [], redactions_overridden: [], attachment_names_redacted: [],
+                    auto_native: [], total: 0 });
   });
 
   const handleAdd = (body: { document_ids?: string[]; tag_id?: number }) => run(async () => {
@@ -185,6 +186,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   });
 
   const needsPages = validation?.needs_pages ?? [];
+  const noImages = validation?.no_images ?? [];
+  // Informational, not a conflict: these ship as natives with a slip sheet.
+  const autoNative = validation?.auto_native ?? [];
 
   const handlePreparePages = () => run(async () => {
     await preparePagesBulk(productionId, { doc_ids: needsPages.map(c => c.document_id) });
@@ -244,7 +248,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   });
 
   const conflictEntries: [string, ValidationConflict[]][] = validation
-    ? (Object.entries(validation).filter(([, v]) => Array.isArray(v) && v.length > 0) as [string, ValidationConflict[]][])
+    ? (Object.entries(validation).filter(([k, v]) => k !== 'auto_native' && Array.isArray(v) && v.length > 0) as [string, ValidationConflict[]][])
     : [];
   const conflictTotal = validation?.total ?? 0;
 
@@ -264,7 +268,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     ? 'Add documents to lock'
     : needsPages.length > 0
       ? 'Prepare pages first; this cannot be overridden'
-      : conflictTotal > 0 && !overrideConflicts ? 'Resolve or override the conflicts to lock' : '';
+      : noImages.length > 0
+        ? 'Some documents have nothing to produce; this cannot be overridden'
+        : conflictTotal > 0 && !overrideConflicts ? 'Resolve or override the conflicts to lock' : '';
 
   const submitCreate = (e: FormEvent) => {
     e.preventDefault();
@@ -510,7 +516,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                     Re-check
                   </button>
                 </div>
-                <p className="sf-hint">Pages that need preparing block the lock; other conflicts can be overridden.</p>
+                <p className="sf-hint">Pages that need preparing, and documents with nothing to produce, block the lock; other conflicts can be overridden.</p>
                 {needsPages.length > 0 && (
                   <div role="status" className="pb-callout pb-callout-warn">
                     {preparing ? (
@@ -522,6 +528,24 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                       </>
                     )}
                   </div>
+                )}
+                {autoNative.length > 0 && (
+                  <details className="pb-callout pb-callout-info">
+                    <summary>
+                      {autoNative.length} document{autoNative.length === 1 ? '' : 's'} will be produced natively: no page images
+                    </summary>
+                    <ul className="pb-conflict-list">
+                      {autoNative.slice(0, 25).map(c => (
+                        <li key={`auto_native-${c.document_id}`}>
+                          <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(c.document_id)}>
+                            {c.control_number}
+                          </button>
+                          <span>{c.detail}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    {autoNative.length > 25 && <p className="sf-note">…and {autoNative.length - 25} more</p>}
+                  </details>
                 )}
                 {conflictTotal === 0 ? (
                   <div className="pb-callout pb-callout-ok">No conflicts. Ready to lock.</div>
@@ -559,7 +583,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
               <div className="pb-footer-end">
                 {lockBlocker && <span className="pb-blocker" id="pb-lock-why">{lockBlocker}</span>}
                 <button type="button" className="btn btn-primary btn-sm"
-                  disabled={busy || members.length === 0 || needsPages.length > 0 || (conflictTotal > 0 && !overrideConflicts)}
+                  disabled={busy || members.length === 0 || needsPages.length > 0 || noImages.length > 0 || (conflictTotal > 0 && !overrideConflicts)}
                   aria-describedby={lockBlocker ? 'pb-lock-why' : undefined}
                   onClick={handleLock}>
                   Lock &amp; assign Bates

@@ -45,7 +45,8 @@ def test_clean_set_no_conflicts():
     assert out["total"] == 0
     assert out == {"qc_pending": [], "privilege_produce": [],
                    "no_images": [], "received_document": [], "needs_pages": [],
-                   "redactions_overridden": [], "attachment_names_redacted": [], "total": 0}
+                   "redactions_overridden": [], "attachment_names_redacted": [],
+                   "auto_native": [], "total": 0}
 
 
 def test_redactions_without_approval_conflict():
@@ -149,12 +150,82 @@ def test_imageable_email_without_pages_needs_pages_not_no_images():
     assert out["no_images"] == []
 
 
-def test_office_file_stays_no_images():
+def test_unprepared_spreadsheet_ships_natively_not_a_conflict():
     d1 = uuid4()
     out = _run(_db2([(d1, "C-1 .0001", None, [], None, None)],
                     info=[(d1, "xlsx", "productions/1/attachments/x/b.xlsx", None, "C-1", None)]), [d1])
-    assert out["needs_pages"] == [] and len(out["no_images"]) == 1
-    assert "can't be imaged" in out["no_images"][0]["detail"]
+    assert out["needs_pages"] == [] and out["no_images"] == []
+    assert [c["control_number"] for c in out["auto_native"]] == ["C-1 .0001"]
+    assert out["total"] == 0   # informational, not a conflict
+
+
+def test_unprepared_word_doc_needs_pages():
+    d1 = uuid4()
+    out = _run(_db2([(d1, "C-1 .0001", None, [], None, None)],
+                    info=[(d1, "docx", "productions/1/attachments/x/m.docx", None, "C-1", None)]), [d1])
+    assert [c["control_number"] for c in out["needs_pages"]] == ["C-1 .0001"]
+    assert out["auto_native"] == []
+
+
+def test_unimageable_type_ships_natively():
+    d1 = uuid4()
+    out = _run(_db2([(d1, "C-1 .0001", None, [], None, None)],
+                    info=[(d1, "zip", "productions/1/attachments/x/a.zip", None, "C-1", None)]), [d1])
+    assert out["no_images"] == [] and out["total"] == 0
+    assert out["auto_native"][0]["detail"] == ".zip files can't be imaged"
+
+
+def test_failed_conversion_ships_natively_with_the_reason():
+    d1 = uuid4()
+    db = _db2([(d1, "C-1 .0001", None, [], None, None)],
+              info=[(d1, "pptx", "productions/1/attachments/x/d.pptx", "failed", "C-1", None)])
+    db.responders.insert(0, ("documents.imaging_error",
+                             FakeResult(rows=[(d1, "the file is password-protected")])))
+    out = _run(db, [d1])
+    assert out["needs_pages"] == [] and out["no_images"] == []
+    assert "password-protected" in out["auto_native"][0]["detail"]
+
+
+def test_failed_email_stays_needs_pages_for_a_retry():
+    d1 = uuid4()
+    out = _run(_db2([(d1, "C-1", None, [], None, None)],
+                    info=[(d1, "email", "productions/1/raw/box.pst", "failed", "C-1", None)]), [d1])
+    assert [c["control_number"] for c in out["needs_pages"]] == ["C-1"]
+    assert out["auto_native"] == []
+
+
+def test_redacted_unimageable_doc_is_never_auto_native():
+    """A document with redactions must not go out as an unredacted native,
+    whatever its disposition: it stays a blocking no_images conflict."""
+    d1, d2 = uuid4(), uuid4()
+    out = _run(_db2([(d1, "C-1", None, [], None, None), (d2, "C-2", "produce", [], None, None)],
+                    info=[(d1, "pptx", "productions/1/attachments/x/d.pptx", "failed", "C-1", None),
+                          (d2, "zip", "productions/1/attachments/x/a.zip", None, "C-2", None)],
+                    red_rows=[(d1, 1, TS), (d2, 2, TS)]), [d1, d2])
+    assert out["auto_native"] == []
+    assert sorted(c["control_number"] for c in out["no_images"]) == ["C-1", "C-2"]
+    assert "no_images" in pv.NON_OVERRIDABLE
+
+
+def test_native_mode_predicate():
+    kw = dict(disposition="produce", file_type="docx", native_path="p/m.docx", has_images=False,
+              imaging_status=None, redaction_count=0, native_file_types=[])
+    assert pv.native_mode(**kw) is None                                   # needs pages
+    assert pv.native_mode(**{**kw, "imaging_status": "failed"}) == "auto"
+    assert pv.native_mode(**{**kw, "imaging_status": "running"}) is None
+    assert pv.native_mode(**{**kw, "has_images": True}) is None
+    assert pv.native_mode(**{**kw, "imaging_status": "failed", "redaction_count": 1}) is None
+    assert pv.native_mode(**{**kw, "imaging_status": "failed", "disposition": "redact_in_part"}) is None
+    assert pv.native_mode(**{**kw, "disposition": "withhold", "imaging_status": "failed"}) is None
+    assert pv.native_mode(**{**kw, "native_path": None, "imaging_status": "failed"}) is None
+    # Emails image from the message; their native_path may be the whole PST.
+    assert pv.native_mode(**{**kw, "file_type": "email", "native_path": "p/box.pst",
+                             "imaging_status": "failed"}) is None
+    # Explicit native types match the category as well as the extension.
+    xl = {**kw, "file_type": "xlsx", "native_path": "p/b.xlsx", "has_images": True}
+    assert pv.native_mode(**{**xl, "native_file_types": ["spreadsheet"]}) == "chosen"
+    assert pv.native_mode(**{**xl, "native_file_types": ["xlsx"]}) == "chosen"
+    assert pv.native_mode(**xl) is None
 
 
 def test_queued_imaging_needs_pages():

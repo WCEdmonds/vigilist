@@ -178,6 +178,18 @@ def test_render_item_tiff_uploads_per_page(monkeypatch):
     assert item.output_path == out
 
 
+def test_render_item_auto_native_without_images_gets_native_slipsheet(monkeypatch):
+    """Auto-native (no page images, set has no native types): one slip sheet,
+    never an attempt to read page images."""
+    uploads, burns = _spies(monkeypatch)
+    doc_id = uuid4()
+    item = FakeItem(doc_id, disposition="produce", produce_native=True, pages=1)
+    db = FakeSession(get_objects={("Document", doc_id): FakeDoc(doc_id, image_paths=())})
+    out = asyncio.run(pr.render_item(db, FakePS(), item))
+    assert len(uploads) == 1 and burns == []
+    assert item.output_path == out
+
+
 def test_render_item_native_uses_native_slipsheet(monkeypatch):
     uploads, burns = _spies(monkeypatch)
     titles = []

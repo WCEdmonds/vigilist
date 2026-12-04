@@ -880,6 +880,63 @@ def test_lock_snapshots_produce_native(monkeypatch):
     assert out.page_count == 1
 
 
+def _lock_db(ps, items, validation_rows, info_rows, doc_rows, red_rows=()):
+    return FakeSession(
+        get_objects={("ProductionSet", 1): ps},
+        responders=[
+            ("coalesce", FakeResult(rows=[(d, n, TS) for d, n in red_rows])),
+            ("production_set_items", FakeResult(items=items)),
+            ("documents.image_paths", FakeResult(rows=validation_rows)),
+            ("documents.imaging_status", FakeResult(rows=info_rows)),
+            ("is_privilege", FakeResult()),
+            ("count(redactions.id)", FakeResult(rows=list(red_rows))),
+            ("documents.page_count", FakeResult(rows=doc_rows)),
+        ],
+    )
+
+
+def test_lock_auto_natives_documents_that_cant_be_imaged(monkeypatch):
+    """A produce doc with no way to be imaged (unsupported type, failed
+    conversion, unprepared spreadsheet) ships natively with a slip sheet
+    instead of blocking the lock."""
+    _patch(monkeypatch)
+    d1, d2 = uuid4(), uuid4()
+    items = [FakeItem(d1, item_id=1), FakeItem(d2, item_id=2)]
+    zip_path, xlsx_path = "productions/1/attachments/x/a.zip", "productions/1/attachments/x/b.xlsx"
+    db = _lock_db(
+        FakePS(), items,
+        validation_rows=[(d1, "C-1", None, [], None, None), (d2, "C-2", None, [], None, None)],
+        info_rows=[(d1, "zip", zip_path, None, "C-1", None), (d2, "xlsx", xlsx_path, None, "C-2", None)],
+        doc_rows=[(d1, "C-1", None, None, TS, None, 1, None, "zip", zip_path),
+                  (d2, "C-2", None, None, TS, None, 40, None, "xlsx", xlsx_path)])
+    out = asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    assert [i.produce_native for i in items] == [True, True]
+    assert [i.pages for i in items] == [1, 1]   # one slip sheet each
+    assert out.page_count == 2
+
+
+def test_lock_refuses_redacted_document_without_images_even_with_override(monkeypatch):
+    """Redactions + no page images: never shipped as an unredacted native."""
+    _patch(monkeypatch)
+    from app.schemas import ProductionSetLockRequest
+    d1 = uuid4()
+    items = [FakeItem(d1, item_id=1)]
+    path = "productions/1/attachments/x/d.pptx"
+    ps = FakePS()
+    db = _lock_db(
+        ps, items,
+        validation_rows=[(d1, "C-1", "produce", [], None, None)],
+        info_rows=[(d1, "pptx", path, "failed", "C-1", None)],
+        doc_rows=[(d1, "C-1", None, None, TS, None, 1, "produce", "pptx", path)],
+        red_rows=[(d1, 2)])
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(rps.lock_production_set(
+            set_id=1, body=ProductionSetLockRequest(override_conflicts=True), db=db, user=FakeUser()))
+    assert exc.value.status_code == 409
+    assert "can't be produced natively" in exc.value.detail
+    assert ps.status == "draft" and items[0].produce_native is not True
+
+
 def test_produced_pdf_409_for_tiff_set(monkeypatch):
     _patch(monkeypatch)
     d1 = uuid4()

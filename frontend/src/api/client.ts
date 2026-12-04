@@ -952,6 +952,8 @@ export interface ValidationReport {
   needs_pages?: ValidationConflict[];
   redactions_overridden?: ValidationConflict[];
   attachment_names_redacted?: ValidationConflict[];
+  /** Not conflicts: documents that can't be imaged and will be produced natively. */
+  auto_native?: ValidationConflict[];
   total: number;
 }
 

@@ -1,7 +1,8 @@
 """Image documents on demand so they can be redacted (and produced as images).
 
 Emails and email attachments are ingested without page images. This turns an
-email (laid out by email_pages), a PDF native, or an image native into page
+email (laid out by email_pages), a PDF native, an image native, or a Word /
+PowerPoint / Excel native (converted to PDF by LibreOffice) into page
 JPEGs plus word sidecars, stored exactly like an ingested PDF's pages
 (ingest_pdf.upload_page_assets), so redaction, burn-in and produced text work
 the same way for them.
@@ -26,6 +27,7 @@ from sqlalchemy.orm import undefer
 from app.models import Document, Redaction
 from app.services.email_pages import render_email_pages
 from app.services.ingest_pdf import iter_pdf_pages, upload_page_assets
+from app.services.office_convert import OFFICE_EXTS, SPREADSHEET_EXTS, check_page_count, convert_to_pdf
 from app.services.storage import get_download_bytes
 
 logger = logging.getLogger(__name__)
@@ -35,7 +37,7 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}
 # (Cloud Tasks' dispatch deadline is 30 minutes). Running jobs are timed
 # from when a worker claimed them, not from when they were queued.
 STALE_IMAGING = timedelta(minutes=35)
-Kind = Literal["email", "pdf", "image"]
+Kind = Literal["email", "pdf", "image", "office"]
 
 
 class ImagingRefused(Exception):
@@ -55,7 +57,16 @@ def imaging_kind(doc) -> Kind | None:
         return "pdf"
     if ext in IMAGE_EXTS:
         return "image"
+    if ext in OFFICE_EXTS:
+        return "office"
     return None
+
+
+def native_first(doc) -> bool:
+    """Spreadsheets can be imaged on request (to redact them) but are
+    produced natively unless someone has prepared their pages."""
+    ext = os.path.splitext(doc.native_path or "")[1].lower()
+    return ext in SPREADSHEET_EXTS
 
 
 def build_pages(doc, kind: Kind, attachment_names: list[str], *, ocr_fn
@@ -81,6 +92,11 @@ def build_pages(doc, kind: Kind, attachment_names: list[str], *, ocr_fn
         if kind == "email":
             pages = render_email_pages(doc, attachment_names)
             pdf, regions = pages.pdf, pages.header_regions
+        elif kind == "office":
+            ext = os.path.splitext(doc.native_path or "")[1].lower()
+            pdf = convert_to_pdf(get_download_bytes(doc.native_path), ext,
+                                 name=getattr(doc, "file_name", None) or doc.native_path)
+            check_page_count(pdf)
         else:
             pdf = get_download_bytes(doc.native_path)
         for n, jpeg, page_ocr in iter_pdf_pages(pdf, ocr_fn):
