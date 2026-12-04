@@ -1,10 +1,13 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.routing import Route
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.routers import ai, annotations, audit, auth, batches, conversations, dashboard, defensibility, documents, entities, export, folders, imaging, ingest, intelligence, notes, privilege, production_sets, productions, qc, queues, redactions, review, sampling, saved_searches, search, search_terms, tags, tar
+from app.mcp_server import build_mcp_asgi
+from app.routers import ai, annotations, audit, auth, batches, conversations, dashboard, defensibility, documents, entities, export, folders, imaging, ingest, intelligence, notes, oauth, privilege, production_sets, productions, qc, queues, redactions, review, sampling, saved_searches, search, search_terms, tags, tar
 
 # Root logger at INFO. DEBUG is never enabled in prod: client SDKs (voyage,
 # anthropic, httpx/httpcore) log full request bodies at DEBUG, which put
@@ -20,7 +23,18 @@ for _name in ("voyage", "voyageai", "anthropic", "httpx", "httpcore", "openai",
     logging.getLogger(_name).setLevel(logging.WARNING)
 logging.getLogger("uvicorn").setLevel(logging.INFO)
 
-app = FastAPI(title="Vigilist", version="0.1.0")
+# Claude connector: the remote MCP server at /mcp (outside /api, so Firebase
+# Hosting never fronts it). Its session manager runs for the app's lifetime.
+mcp_asgi, mcp_session_manager = build_mcp_asgi()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async with mcp_session_manager.run():
+        yield
+
+
+app = FastAPI(title="Vigilist", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,6 +75,8 @@ app.include_router(dashboard.router)
 app.include_router(review.router)
 app.include_router(intelligence.router)
 app.include_router(entities.router)
+app.include_router(oauth.router)
+app.router.routes.append(Route("/mcp", endpoint=mcp_asgi, methods=["GET", "POST", "DELETE"]))
 
 
 @app.get("/api/health")

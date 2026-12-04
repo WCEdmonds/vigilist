@@ -5,6 +5,7 @@ import DocumentViewer from './components/DocumentViewer';
 import AuthImage from './components/AuthImage';
 import AttachmentBadge from './components/AttachmentBadge';
 import AuthPage from './components/AuthPage';
+import ConnectClaude from './components/ConnectClaude';
 import EditableTitle from './components/EditableTitle';
 import EntitiesView from './components/EntitiesView';
 import AiActivityIndicator from './components/AiActivityIndicator';
@@ -1717,5 +1718,7 @@ function AppContent() {
     </div>
   );
   if (!user) return <AuthPage />;
+  // Claude connector consent (the backend's /oauth/authorize lands here).
+  if (window.location.pathname === '/connect/claude') return <ConnectClaude />;
   return <AppRouter key={user.uid} />;
 }

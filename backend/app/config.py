@@ -31,6 +31,15 @@ class Settings(BaseSettings):
     resend_api_key: str = ""
     resend_from_email: str = "Vigilist <noreply@qndary.com>"
     app_url: str = "https://ediscover.web.app"
+    # Claude connector (remote MCP server + its OAuth server).
+    # Public base URL of this API as Claude reaches it (OAuth issuer, MCP
+    # resource = <base>/mcp). Empty = derived from each request's host, so the
+    # Cloud Run URL works without configuration. Must NOT be the Firebase
+    # Hosting domain: Hosting buffers responses and cuts them off at 60 s.
+    mcp_public_url: str = ""
+    # Frontend consent page the authorize endpoint sends the browser to.
+    # Empty = <app_url>/connect/claude.
+    oauth_consent_url: str = ""
     # Cloud Tasks / GCP — used to fan out ingest work across separate
     # Cloud Run invocations so long-running ingests can't be killed by
     # container scale-down. When these are unset, ingest falls back to

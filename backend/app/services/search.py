@@ -214,6 +214,7 @@ def build_search_conditions(
     entity_id: UUID | None = None,
     tag_id: int | None = None,
     match_any: bool = False,
+    custodian: str | None = None,
 ) -> tuple[list, object | None, bool]:
     """WHERE clauses for a search. Shared by /api/search and bulk
     tag-by-query so both resolve exactly the same document set.
@@ -232,7 +233,7 @@ def build_search_conditions(
                         or source_party or source_type or email
                         or date_from is not None or date_to is not None
                         or folder_id is not None or entity_id is not None
-                        or tag_id is not None)
+                        or tag_id is not None or bool((custodian or "").strip()))
 
     conditions = []
     tsquery = None
@@ -284,6 +285,10 @@ def build_search_conditions(
         conditions.append(Document.id.in_(
             select(DocumentTag.document_id).where(DocumentTag.tag_id == tag_id)))
 
+    if (custodian or "").strip():
+        # Case-insensitive substring: custodians are typed by hand in load files.
+        conditions.append(Document.custodian.ilike(f"%{escape_like(custodian.strip())}%", escape="\\"))
+
     return conditions, tsquery, has_criteria
 
 
@@ -307,6 +312,8 @@ async def search_documents(
     folder_id: int | None = None,
     entity_id: UUID | None = None,
     match_any: bool = False,
+    tag_id: int | None = None,
+    custodian: str | None = None,
 ) -> tuple[list[dict], int]:
     """Execute a full-text search and return results with snippets.
 
@@ -328,6 +335,8 @@ async def search_documents(
         folder_id=folder_id,
         entity_id=entity_id,
         match_any=match_any,
+        tag_id=tag_id,
+        custodian=custodian,
     )
     if not has_criteria:
         return [], 0
