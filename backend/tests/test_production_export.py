@@ -1,3 +1,4 @@
+import pytest
 """Fake-session tests for production export assembly (P2-3). No DB/GCS."""
 
 import asyncio
@@ -9,6 +10,24 @@ from uuid import uuid4
 import app.services.production_export as pe
 from tests.fakes import TS, FakeResult, FakeSession
 
+
+
+@pytest.fixture(autouse=True)
+def _stream_via_upload_file(monkeypatch, tmp_path):
+    """Packages stream to Storage; route the stream through storage.upload_file
+    (which these tests stub) so they can inspect the finished zip."""
+    import contextlib
+
+    from app.services import production_export as pe_mod
+
+    @contextlib.contextmanager
+    def fake_stream(remote_path, content_type=None):
+        local = tmp_path / "pkg.zip"
+        with open(local, "wb") as f:
+            yield pe_mod.storage._WriteOnly(f)
+        pe_mod.storage.upload_file(str(local), remote_path, content_type)
+
+    monkeypatch.setattr(pe_mod.storage, "open_upload_stream", fake_stream)
 
 class FakePS:
     def __init__(self, **kw):
