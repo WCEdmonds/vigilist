@@ -91,8 +91,6 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   const [excludeReceived, setExcludeReceived] = useState(true);
   const [lastAdd, setLastAdd] = useState('');
   const [overrideConflicts, setOverrideConflicts] = useState(false);
-  // Pages are being prepared for needs_pages members; validation is polled.
-  const [preparing, setPreparing] = useState(false);
 
   const currentSetId = set?.id ?? (typeof setId === 'number' ? setId : null);
 
@@ -181,18 +179,32 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   // Informational, not a conflict: these ship as natives with a slip sheet.
   const autoNative = validation?.auto_native ?? [];
 
+  // "Prepare pages" state comes from the server per document, not from a
+  // flag set on click: a failed email stays in needs_pages, so spinning until
+  // the list emptied meant one failure spun forever with no way to retry.
+  const pagesInProgress = needsPages.filter(c => c.imaging === 'in_progress');
+  const pagesFailed = needsPages.filter(c => c.imaging === 'failed');
+  const pagesToStart = needsPages.filter(c => c.imaging !== 'in_progress');
+  const preparing = pagesInProgress.length > 0;
+  const commonError = (() => {
+    const counts = new Map<string, number>();
+    for (const c of pagesFailed) if (c.error) counts.set(c.error, (counts.get(c.error) ?? 0) + 1);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  })();
+
   const handlePreparePages = () => run(async () => {
-    await preparePagesBulk(productionId, { doc_ids: needsPages.map(c => c.document_id) });
-    setPreparing(true);
+    await preparePagesBulk(productionId, { doc_ids: pagesToStart.map(c => c.document_id) });
+    if (currentSetId) setValidation(await getProductionSetValidation(currentSetId));
   });
 
+  // Poll while anything is being prepared; stops by itself once every job
+  // has finished or failed.
   useEffect(() => {
     if (!preparing || !currentSetId) return;
     const timer = window.setInterval(() => {
-      getProductionSetValidation(currentSetId).then(v => {
-        setValidation(v);
-        if (!(v.needs_pages ?? []).length) setPreparing(false);
-      }).catch(e => console.warn('validation poll failed:', e));
+      getProductionSetValidation(currentSetId)
+        .then(setValidation)
+        .catch(e => console.warn('validation poll failed:', e));
     }, 5000);
     return () => window.clearInterval(timer);
   }, [preparing, currentSetId]);
@@ -511,7 +523,19 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                 {needsPages.length > 0 && (
                   <div role="status" className="pb-callout pb-callout-warn">
                     {preparing ? (
-                      <><span className="spinner spinner-sm" /> Preparing pages for {needsPages.length} document{needsPages.length === 1 ? '' : 's'}…</>
+                      <>
+                        <span className="spinner spinner-sm" /> Preparing pages for {pagesInProgress.length} document{pagesInProgress.length === 1 ? '' : 's'}…
+                        {pagesFailed.length > 0 && <span> {pagesFailed.length} failed so far.</span>}
+                      </>
+                    ) : pagesFailed.length > 0 ? (
+                      <>
+                        <span>
+                          {pagesFailed.length} document{pagesFailed.length === 1 ? '' : 's'} couldn't be prepared
+                          {commonError ? <>: <em>{commonError}</em></> : ''}.
+                          {pagesToStart.length > pagesFailed.length && ` ${pagesToStart.length - pagesFailed.length} not started yet.`}
+                        </span>
+                        <button type="button" className="btn btn-secondary btn-xs" disabled={busy} onClick={handlePreparePages}>Retry</button>
+                      </>
                     ) : (
                       <>
                         <span>{needsPages.length} document{needsPages.length === 1 ? ' needs' : 's need'} pages prepared before lock.</span>
