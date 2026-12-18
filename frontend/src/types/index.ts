@@ -55,6 +55,8 @@ export interface DocumentSummary {
   title: string | null;
   /** The file name as uploaded / as named in the load file. */
   original_filename?: string | null;
+  /** Sent date for emails, else the created date; null when undated. */
+  doc_date?: string | null;
   processing_status: string;
   tags: Tag[];
   note_count: number;

@@ -83,7 +83,8 @@ def test_list_carries_original_filename(monkeypatch):
     doc = SimpleNamespace(
         id=uuid.uuid4(), production_id=1, bates_begin="ACME000001", bates_end="ACME000002",
         page_count=2, native_path=None, title="Q3 Widget Forecast", processing_status="complete",
-        tags=[], metadata_={"File Name": "acme_q3_forecast.xlsx"})
+        tags=[], metadata_={"File Name": "acme_q3_forecast.xlsx"},
+        date_sent=None, date_created=None)
     db = FakeSession(responders=[("count(documents.id)", FakeResult(scalar=1)),
                                  ("LIMIT", FakeResult(items=[doc]))])
     out = _call(db, production_id=1)

@@ -145,6 +145,11 @@ def document_date():
     return func.coalesce(Document.date_sent, Document.date_created)
 
 
+def document_date_of(doc):
+    """`document_date()` for an already-loaded Document — keep the two in step."""
+    return doc.date_sent or doc.date_created
+
+
 def date_order(direction: str) -> list:
     """ORDER BY document date with undated documents last, Bates as tiebreak."""
     d = document_date()

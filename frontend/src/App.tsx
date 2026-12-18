@@ -1180,6 +1180,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                       <th>Bates Range</th>
                       {docCols.show('title') && <th>Title</th>}
                       {docCols.show('filename') && <th>File Name</th>}
+                      {docCols.show('date') && <th style={{ width: 100 }}>Date</th>}
                       {docCols.show('type') && <th style={{ width: 80 }}>Type</th>}
                       {docCols.show('people') && <th>People/Orgs</th>}
                       {docCols.show('pages') && <th>Pages</th>}
@@ -1235,6 +1236,9 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                         {docCols.show('filename') && <td className="meta-cell" title={d.original_filename ?? undefined}
                           style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {d.original_filename ?? '—'}
+                        </td>}
+                        {docCols.show('date') && <td className="meta-cell" style={{ whiteSpace: 'nowrap' }}>
+                          {d.doc_date ? new Date(d.doc_date).toLocaleDateString('en-CA') : '—'}
                         </td>}
                         {docCols.show('type') && <td className="meta-cell">
                           <span className={`badge badge-${
