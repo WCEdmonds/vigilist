@@ -161,3 +161,44 @@ def test_emoji_become_named_placeholders_and_no_word_is_lost():
 
     text = "".join(p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
     assert "[fire]Your team has sent 71 messages" in unicodedata.normalize("NFKC", text)
+
+
+# ── Production set "Look On Media": 536 of 536 emails refused ─────────────────
+# Two causes, both false alarms from the completeness check, not lost text.
+
+
+def test_replacement_character_keeps_word_boundaries():
+    """A smart quote that was undecodable at ingest is stored as U+FFFD. MuPDF
+    drew it as a LETTER ("ȹ"), fusing "I�m" into one word, so "i" and "m"
+    looked missing — two per apostrophe — and every such email was refused."""
+    body = "I\ufffdm almost done. Didn\ufffdt work. We\ufffdre in good shape."
+    pages = ep.render_email_pages(_email(text_content=body), [])
+    text = "".join(p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
+    assert "I?m almost done. Didn?t work. We?re in good shape." in text
+    assert "\u0239" not in text  # the wrong glyph MuPDF used to draw
+
+
+def test_replacement_character_in_html_body_and_header_keeps_html_layout():
+    doc = _email(email_subject="Re: it\ufffds done",
+                 email_body_html="<p>I\ufffdll send the build.</p><p>Thanks</p>")
+    html = ep.email_html(doc, [], plain=False)
+    assert "\ufffd" not in html
+    pdf, _, _ = ep._layout(html)
+    header = "Subject: Re: it\ufffds done From: Alice To: bob"
+    assert ep._missing_words(header + " " + ep._html_text(doc.email_body_html), pdf) == 0
+
+
+def test_teams_join_link_wraps_instead_of_being_clipped():
+    """A Teams invite's join link has no space and almost none of the old break
+    characters for hundreds of characters; it ran off the page."""
+    link = ("https://teams.microsoft.com/l/meetup-join/19%3ameeting_YmFhZWYwMjAtNzQ4Ny00YjE2LWE1"
+            "%40thread.v2/0?context=%7b%22Tid%22%3a%2222f51d38a6-1b2c-4d5e-8f90-123456789abc%22"
+            "%2c%22Oid%22%3a%22532a0195-aaaa-bbbb-cccc-ddddeeeeffff%22%7d")
+    body = "Join the meeting\n" + "_" * 80 + f"\nClick here to join: {link}\n" + "_" * 80
+    ep.render_email_pages(_email(text_content=body), [])  # raises if any word is clipped
+
+
+def test_dotted_and_percent_encoded_runs_wrap():
+    body = ("a.very.long.dotted.identifier.with.many.parts.that.keeps.going.and.going.and.going.on.and.on.amen "
+            + "q=" + "%20".join(["word"] * 40))
+    ep.render_email_pages(_email(text_content=body), [])

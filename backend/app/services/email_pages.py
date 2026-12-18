@@ -132,6 +132,15 @@ def _header_values(doc, attachment_names: list[str]) -> dict[str, str]:
 # not honoured (the former is even drawn as a stray glyph).
 SOFT_HYPHEN = "\u00ad"
 _BREAK_AFTER_PUNCT = re.compile(r"([,;:/=&?|])(?=\S)")
+# Inside a run with no space that is too long to fit on a line, also allow a
+# break after ANY punctuation: a Teams join link
+# ("19%3ameeting_…%40thread.v2/0?context=%7b%22Tid%22…") or a dotted/percent-
+# encoded run had no allowed break for hundreds of characters and was clipped.
+# Only long runs, so an ordinary address never wraps mid-way when a space is
+# available. Punctuation already separates words for the word check, so a
+# break here can never split a word.
+_LONG_RUN = re.compile(r"\S{41,}")
+_ANY_PUNCT = re.compile(r"([^\w\s" + SOFT_HYPHEN + r"])(?=[^\s" + SOFT_HYPHEN + r"])")
 _LONG_WORD = re.compile(r"(\w{30})(?=\w)")
 LONG_TOKEN = 30
 
@@ -147,17 +156,32 @@ def _emoji_name(m: re.Match) -> str:
     return f"[{name.lower()}]" if name else "[symbol]"
 
 
+# U+FFFD (the "replacement character") marks bytes that were undecodable when
+# the email was ingested — typically a Windows-1252 smart quote, so "I’m"
+# arrives as "I�m". The page font has no glyph for it and MuPDF draws a LETTER
+# instead (U+FFFD came out as U+0239 "ȹ"), fusing "I�m" into one word "iȹm";
+# the word check then reports "i" and "m" missing and refuses the email. Draw
+# a plain "?": it keeps the word boundary, and the original character is
+# already gone, so nothing is hidden by it. (Of the BMP characters MuPDF
+# mis-draws this way, this is the only one common in email.)
+REPLACEMENT_CHAR = "\ufffd"
+REPLACEMENT_SHOWN_AS = "?"
+
+
 def _renderable(text: str) -> str:
-    """text with emoji replaced by a bracketed name, e.g. [fire]."""
-    return _ASTRAL.sub(_emoji_name, text)
+    """text with emoji replaced by a bracketed name, e.g. [fire], and the
+    replacement character by "?"."""
+    return _ASTRAL.sub(_emoji_name, text).replace(REPLACEMENT_CHAR, REPLACEMENT_SHOWN_AS)
 
 
 def _breakable(text: str) -> str:
     """text with optional break points after joining punctuation and every
     30 characters inside long words, so no line is wider than the page."""
     text = _renderable(text)
-    return _LONG_WORD.sub(lambda m: m.group(1) + SOFT_HYPHEN,
-                          _BREAK_AFTER_PUNCT.sub(lambda m: m.group(1) + SOFT_HYPHEN, text))
+    text = _BREAK_AFTER_PUNCT.sub(lambda m: m.group(1) + SOFT_HYPHEN, text)
+    text = _LONG_RUN.sub(
+        lambda run: _ANY_PUNCT.sub(lambda m: m.group(1) + SOFT_HYPHEN, run.group(0)), text)
+    return _LONG_WORD.sub(lambda m: m.group(1) + SOFT_HYPHEN, text)
 
 
 def _plain_paragraphs(text: str) -> str:
@@ -184,7 +208,9 @@ def email_html(doc, attachment_names: list[str], plain: bool = False) -> str:
                     f"<b>{_LABELS[field]}</b> {html_lib.escape(_breakable(value))}</p>")
     rows.append('<hr id="hdr-end"/>')
     if doc.email_body_html and not plain:
-        body = sanitize_body_html(doc.email_body_html)
+        # Text nodes only carry U+FFFD as data; swapping it here keeps the
+        # HTML layout (the viewer's own copy of the body is untouched).
+        body = sanitize_body_html(doc.email_body_html).replace(REPLACEMENT_CHAR, REPLACEMENT_SHOWN_AS)
     else:
         body = _plain_paragraphs(_plain_body(doc))
     return "".join(rows) + body
