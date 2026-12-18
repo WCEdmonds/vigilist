@@ -30,7 +30,7 @@ from app.services.audit import log_action
 from app.services.produced_bates import resolve_produced_bates
 from app.services.families import parent_fields, parent_refs_for_ids
 from app.services.field_mapping import original_filename
-from app.services.search import date_order, mentions_entity, require_entity_in_scope
+from app.services.search import date_order, document_date_of, mentions_entity, require_entity_in_scope
 from app.schemas import (
     BatesCandidateOut, BatesCandidatesOut, DocumentDetail, DocumentSummary,
     DocumentTagOut, EmailAttachmentOut, EmailViewOut, PaginatedDocuments, TagOut,
@@ -291,6 +291,7 @@ async def list_documents(
                 file_type=get_file_type(d.native_path, d.page_count),
                 title=d.title,
                 original_filename=original_filename(d.metadata_),
+                doc_date=document_date_of(d),
                 processing_status=d.processing_status,
                 tags=[TagOut.model_validate(dt.tag) for dt in d.tags],
                 note_count=note_counts.get(d.id, 0),

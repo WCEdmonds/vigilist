@@ -6,6 +6,7 @@ export const DOC_COLUMNS = [
   { key: 'bates', label: 'Bates Range', locked: true },
   { key: 'title', label: 'Title' },
   { key: 'filename', label: 'File Name', defaultHidden: true },
+  { key: 'date', label: 'Date' },
   { key: 'type', label: 'Type' },
   { key: 'people', label: 'People/Orgs' },
   { key: 'pages', label: 'Pages' },

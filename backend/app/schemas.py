@@ -212,6 +212,8 @@ class DocumentSummary(BaseModel):
     file_type: str = "document"
     title: str | None = None
     original_filename: str | None = None
+    # Sent date for emails, else the created date (same rule as the date sort).
+    doc_date: datetime | None = None
     processing_status: str = "complete"
     tags: list[TagOut] = []
     note_count: int = 0
