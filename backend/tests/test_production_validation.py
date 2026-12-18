@@ -269,3 +269,60 @@ def test_native_production_member_needs_no_pages():
               info=[(d1, "pdf", "productions/1/attachments/x/a.pdf", None, "C-1", None)])
     out = asyncio.run(pv.compute_conflicts(db, ps, [d1]))
     assert out["needs_pages"] == [] and out["no_images"] == []
+
+
+# ── "Prepare pages" state per needs_pages entry ──────────────────────────────
+# The builder used to spin until needs_pages emptied, and a failed email never
+# leaves needs_pages — so one failure meant a spinner forever and no retry.
+
+from datetime import datetime, timezone
+
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+
+
+def test_prep_state():
+    fresh, stale = NOW - timedelta(minutes=5), NOW - pv.STALE_IMAGING - timedelta(minutes=1)
+    assert pv.prep_state(None, None, NOW) == "not_started"
+    assert pv.prep_state("done", None, NOW) == "not_started"
+    assert pv.prep_state("failed", None, NOW) == "failed"
+    assert pv.prep_state("queued", fresh, NOW) == "in_progress"
+    assert pv.prep_state("running", fresh, NOW) == "in_progress"
+    assert pv.prep_state("running", None, NOW) == "in_progress"
+    # A job that died without recording a result can be retried.
+    assert pv.prep_state("running", stale, NOW) == "failed"
+    assert pv.prep_state("queued", stale.replace(tzinfo=None), NOW) == "failed"
+
+
+def _email_db(status, error=None, requested_at=None):
+    d1 = uuid4()
+    db = _db2([(d1, "C-1", None, [], None, None)],
+              info=[(d1, "email", "productions/1/raw/box.pst", status, "C-1", None)])
+    if error is not None:
+        db.responders.insert(0, ("documents.imaging_error", FakeResult(rows=[(d1, error)])))
+    if requested_at is not None:
+        db.responders.insert(0, ("documents.imaging_requested_at", FakeResult(rows=[(d1, requested_at)])))
+    return _run(db, [d1])["needs_pages"]
+
+
+def test_failed_email_entry_carries_the_reason():
+    [entry] = _email_db("failed", error="could not lay out the whole email (2 words would be missing)")
+    assert entry["imaging"] == "failed"
+    assert entry["error"].startswith("could not lay out")
+
+
+def test_email_being_prepared_is_in_progress_without_an_error():
+    [entry] = _email_db("running", requested_at=datetime.now(timezone.utc))
+    assert entry["imaging"] == "in_progress"
+    assert "error" not in entry
+
+
+def test_stalled_email_is_reported_failed_so_it_can_be_retried():
+    long_ago = datetime.now(timezone.utc) - pv.STALE_IMAGING - timedelta(minutes=5)
+    [entry] = _email_db("running", requested_at=long_ago)
+    assert entry["imaging"] == "failed"
+    assert entry["error"] == pv.STALLED_ERROR
+
+
+def test_unprepared_email_is_not_started():
+    [entry] = _email_db(None)
+    assert entry["imaging"] == "not_started"

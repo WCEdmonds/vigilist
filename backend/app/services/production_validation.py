@@ -8,6 +8,7 @@ Dispositions are derived live so validation works on draft sets.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +23,7 @@ from app.models import (
 )
 from app.services.sql_arrays import ids_match, strings_match
 from app.services.families import is_attachment
-from app.services.imaging import imaging_kind, native_first
+from app.services.imaging import STALE_IMAGING, imaging_kind, native_first
 from app.services.privilege import effective_disposition, qc_status
 from app.services.redacted_metadata import blanked_fields
 
@@ -71,6 +72,25 @@ def native_mode(*, disposition: str, file_type: str | None, native_path: str | N
     return None
 
 
+STALLED_ERROR = "preparing stopped without finishing"
+
+
+def prep_state(imaging_status: str | None, requested_at, now) -> str:
+    """Where a document stands in "prepare pages": in_progress, failed, or
+    not_started. A job still marked queued/running past STALE_IMAGING died
+    without recording a result; it is reported as failed so it can be retried
+    (the prepare endpoint re-queues it on the same rule)."""
+    if imaging_status in ("queued", "running"):
+        if requested_at is None:
+            return "in_progress"
+        if requested_at.tzinfo is None:
+            requested_at = requested_at.replace(tzinfo=timezone.utc)
+        return "in_progress" if now - requested_at < STALE_IMAGING else "failed"
+    if imaging_status == "failed":
+        return "failed"
+    return "not_started"
+
+
 async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
                             doc_ids: list) -> dict:
     out: dict = {"qc_pending": [], "privilege_produce": [], "no_images": [],
@@ -110,6 +130,11 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     imaging_errors = dict((await db.execute(
         select(Document.id, Document.imaging_error).where(ids_match(Document.id, failed))
     )).all()) if failed else {}
+    pending = [did for did, (_ft, _np, st, _fam, _hr) in info.items() if st in ("queued", "running")]
+    requested_at = dict((await db.execute(
+        select(Document.id, Document.imaging_requested_at).where(ids_match(Document.id, pending))
+    )).all()) if pending else {}
+    now = datetime.now(timezone.utc)
     families = {fam for (_ft, _np, _st, fam, _hr) in info.values() if fam}
     parents: dict = {}
     if families:
@@ -184,9 +209,16 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
             # (A failed non-email document with a native already went "auto";
             # a failed email stays here so the builder offers a retry.)
             elif imaging_kind(probe) is not None or imaging_status in ("queued", "running"):
-                out["needs_pages"].append({
-                    "document_id": str(did), "control_number": control,
-                    "detail": "pages must be prepared before lock"})
+                # The builder shows a spinner only for in_progress, and a
+                # retry with the reason for failed — never a spinner that
+                # outlives the jobs.
+                state = prep_state(imaging_status, requested_at.get(did), now)
+                entry = {"document_id": str(did), "control_number": control,
+                         "detail": "pages must be prepared before lock", "imaging": state}
+                if state == "failed":
+                    entry["error"] = imaging_errors.get(did) or STALLED_ERROR
+                    entry["detail"] = f"preparing pages failed: {entry['error']}"
+                out["needs_pages"].append(entry)
             else:
                 out["no_images"].append({
                     "document_id": str(did), "control_number": control,

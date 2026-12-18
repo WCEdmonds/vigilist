@@ -942,6 +942,10 @@ export interface ValidationConflict {
   document_id: string;
   control_number: string;
   detail: string;
+  /** needs_pages only: where "prepare pages" stands for this document. */
+  imaging?: 'in_progress' | 'failed' | 'not_started';
+  /** needs_pages only, when imaging is "failed": why. */
+  error?: string;
 }
 
 export interface ValidationReport {
