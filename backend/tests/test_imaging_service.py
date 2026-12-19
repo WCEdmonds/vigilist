@@ -132,6 +132,38 @@ def test_build_pages_multiframe_tiff(sink, monkeypatch):
     assert count == 2 and len(ocrs) == 2 and all(ocrs)
 
 
+def test_transparent_image_is_laid_on_white(sink, monkeypatch):
+    """A transparent logo converted straight to RGB kept the colour under its
+    transparent pixels (black here), so dark lettering became a black block."""
+    seen = []
+    logo = Image.new("RGBA", (40, 20), (0, 0, 0, 0))
+    logo.putpixel((5, 5), (0, 0, 0, 255))
+    buf = io.BytesIO()
+    logo.save(buf, format="PNG")
+    monkeypatch.setattr(im, "get_download_bytes", lambda path: buf.getvalue())
+    monkeypatch.setattr(im, "upload_page_assets",
+                        lambda pid, bates, n, jpeg, ocr, images, ocrs, errors: (
+                            seen.append(Image.open(io.BytesIO(jpeg)).convert("RGB")),
+                            images.append(f"p{n}"), ocrs.append(f"o{n}")))
+    doc = _doc(file_type="png", native_path="productions/4/attachments/x/logo.png")
+    im.build_pages(doc, "image", [], ocr_fn=_ocr)
+    page = seen[0]
+    assert min(page.getpixel((30, 15))) > 240          # background white, not black
+    assert max(page.getpixel((5, 5))) < 60             # the lettering kept
+
+
+@pytest.mark.parametrize("mode", ["P", "LA", "L", "RGB"])
+def test_on_white_handles_each_mode(mode):
+    src = Image.new("RGBA", (4, 4), (0, 0, 0, 0)).convert(mode) if mode != "P" else None
+    if mode == "P":
+        src = Image.new("P", (4, 4), 0)
+        src.info["transparency"] = 0
+    out = im.on_white(src)
+    assert out.mode == "RGB" and out.size == (4, 4)
+    if mode in ("P", "LA"):
+        assert out.getpixel((0, 0)) == (255, 255, 255)
+
+
 def _session(doc, redactions=0):
     return FakeSession(
         get_objects={("Document", doc.id): doc},

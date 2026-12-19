@@ -63,6 +63,21 @@ def imaging_kind(doc) -> Kind | None:
     return None
 
 
+def on_white(frame):
+    """RGB, with any transparency laid on white. A plain RGB conversion keeps
+    whatever colour sits under the transparent pixels, often black, so a
+    transparent logo with dark lettering came out as a black block."""
+    from PIL import Image
+
+    if frame.mode in ("RGBA", "LA", "PA") or (
+            frame.mode in ("P", "L", "RGB") and "transparency" in frame.info):
+        rgba = frame.convert("RGBA")
+        page = Image.new("RGB", rgba.size, "white")
+        page.paste(rgba, mask=rgba.getchannel("A"))
+        return page
+    return frame.convert("RGB")
+
+
 def native_first(doc) -> bool:
     """Spreadsheets can be imaged on request (to redact them) but are
     produced natively unless someone has prepared their pages."""
@@ -85,7 +100,7 @@ def build_pages(doc, kind: Kind, attachment_names: list[str], *, ocr_fn
         img = Image.open(io.BytesIO(get_download_bytes(doc.native_path)))
         for n, frame in enumerate(ImageSequence.Iterator(img), start=1):
             buf = io.BytesIO()
-            frame.convert("RGB").save(buf, format="JPEG", quality=90)
+            on_white(frame).save(buf, format="JPEG", quality=90)
             jpeg = buf.getvalue()
             upload_page_assets(doc.production_id, doc.bates_begin, n, jpeg, ocr_fn(jpeg),
                                image_paths, ocr_paths, errors)
