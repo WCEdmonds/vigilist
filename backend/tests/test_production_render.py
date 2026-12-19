@@ -1,6 +1,7 @@
 """Fake-session tests for the production render pipeline (P2-2). No DB/GCS."""
 
 import asyncio
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
@@ -41,10 +42,12 @@ class FakeItem:
 
 
 class FakeDoc:
-    def __init__(self, doc_id, image_paths=("p1.jpg", "p2.jpg")):
+    def __init__(self, doc_id, image_paths=("p1.jpg", "p2.jpg"), **kw):
         self.id = doc_id
         self.bates_begin = "C-1"
         self.image_paths = list(image_paths)
+        self.page_count = kw.get("page_count", len(self.image_paths))
+        self.imaging_status = kw.get("imaging_status", "done")
 
 
 class FakeRed:
@@ -245,3 +248,34 @@ def test_long_documents_are_rendered_one_page_at_a_time(monkeypatch):
     assert doc.page_count == 300
     assert round(doc[0].rect.width) == round(1275 / 150 * 72)  # same size as before
     assert peak <= 2
+
+
+@pytest.mark.parametrize("doc_kw", [
+    dict(image_paths=()),                                      # re-prepare cleared its pages
+    dict(image_paths=("p1.jpg", "p2.jpg"), imaging_status="running"),
+    dict(image_paths=("p1.jpg",), page_count=1),               # re-laid out on fewer pages
+])
+def test_render_item_refuses_pages_changed_after_lock(monkeypatch, doc_kw):
+    """Batches already queued when a member was re-prepared must not stamp
+    the lock's Bates on different pages."""
+    uploads, _ = _spies(monkeypatch)
+    doc_id = uuid4()
+    item = FakeItem(doc_id, disposition="produce", pages=2)
+    db = FakeSession(get_objects={("Document", doc_id): FakeDoc(doc_id, **doc_kw)})
+    with pytest.raises(RuntimeError, match="Pages changed after lock for: SMITH000001"):
+        asyncio.run(pr.render_item(db, FakePS(), item))
+    assert uploads == [] and item.output_path is None
+
+
+def test_render_item_refuses_pages_prepared_after_lock_at_the_same_count(monkeypatch):
+    uploads, _ = _spies(monkeypatch)
+    doc_id = uuid4()
+    item = FakeItem(doc_id, disposition="produce", pages=2)
+    doc = FakeDoc(doc_id)
+    doc.imaging_requested_at = datetime(2026, 7, 2, tzinfo=timezone.utc)
+    ps = FakePS()
+    ps.locked_at = datetime(2026, 7, 1)  # stored naive UTC
+    db = FakeSession(get_objects={("Document", doc_id): doc})
+    with pytest.raises(RuntimeError, match="Pages changed after lock"):
+        asyncio.run(pr.render_item(db, ps, item))
+    assert uploads == []

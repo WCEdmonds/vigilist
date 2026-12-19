@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import Document, ProductionSet, ProductionSetItem, Redaction
 from app.services import storage
 from app.services.endorse import page_bates_numbers, slip_sheet, stamp_page
+from app.services.page_drift import item_pages_drifted, page_drift_message
 from app.services.redaction_drift import drift_message, redaction_drift
 from app.services.redaction_render import burn_page
 
@@ -56,11 +57,13 @@ def _load_page(raw_path: str) -> Image.Image | None:
 async def render_item(db: AsyncSession, ps: ProductionSet,
                       item: ProductionSetItem) -> str:
     doc = await db.get(Document, item.document_id)
-    # Belt and braces for batches already queued when redactions changed.
+    # Belt and braces for batches already queued when redactions or pages changed.
     drifted = (await redaction_drift(db, ps, [item])
                if getattr(item, "redaction_count", None) is not None else [])
     if drifted:
         raise RuntimeError(drift_message(drifted))
+    if item_pages_drifted(item, doc, getattr(ps, "locked_at", None)):
+        raise RuntimeError(page_drift_message([item.bates_begin]))
     designation = item.designation or ps.designation
 
     if item.disposition == "withhold":

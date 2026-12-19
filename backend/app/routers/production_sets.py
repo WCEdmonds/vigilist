@@ -5,10 +5,11 @@ import re
 from datetime import datetime, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse, Response
-from sqlalchemy import delete as sa_delete, func, select, update as sa_update
+from sqlalchemy import and_, delete as sa_delete, func, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, load_only
 
 from app.database import get_db
 from app.dependencies import ROLE_RANK, get_accessible_production_ids, get_user_role_for_production
@@ -23,6 +24,7 @@ from app.models import (
     Tag,
     User,
 )
+from app.routers import imaging as imaging_router
 from app.routers.auth import get_current_user
 from app.schemas import (
     ProductionSetAddDocuments,
@@ -32,17 +34,22 @@ from app.schemas import (
     ProductionSetMemberOut,
     ProductionSetOut,
     ProductionSetRemoveDocuments,
+    ProductionSetReprepareRequest,
 )
 from app.services.sql_arrays import ids_match, strings_match
 from app.services import tasks
 from app.services.audit import log_action
 from app.services.designations import combine_designations
+from app.services.email_page_check import (
+    NOT_MEMBER, annotation_counts, check_email_pages, reprepare_refusals,
+)
 from app.services.oidc import verify_cloud_tasks_request
 from app.services.privilege import effective_disposition
 from app.services.production_export import compute_manifest, package_set
 from app.services.production_render import finalize_if_complete, render_batch
 from app.services.privilege_log import build_set_privilege_log_rows, privilege_log_csv
 from app.services.production_validation import NON_OVERRIDABLE, chosen_native, compute_conflicts
+from app.services.page_drift import page_drift, page_drift_message
 from app.services.redaction_drift import drift_message, redaction_drift
 from app.services.storage import delete_prefix, get_signed_url
 from app.services.production_numbering import (
@@ -152,12 +159,41 @@ async def list_production_sets(
             .group_by(ProductionSetItem.production_set_id)
         )).all()
         counts = {r[0]: r[1] for r in rows}
+    spans = await _locked_spans(db, [s.id for s in sets if s.status == "locked"])
     out = []
     for s in sets:
         o = ProductionSetOut.model_validate(s)
         o.doc_count = counts.get(s.id, 0)
+        if s.id in spans:
+            o.bates_begin, o.bates_end, o.page_count = spans[s.id]
         out.append(o)
     return out
+
+
+async def _locked_spans(db: AsyncSession, set_ids: list[int]) -> dict:
+    """set id -> (first Bates, last Bates, pages) of each locked set, in one
+    query: the ends are the first and last items by sort_order (Bates strings
+    don't compare as numbers once a number outgrows its padding)."""
+    if not set_ids:
+        return {}
+    span = (
+        select(ProductionSetItem.production_set_id.label("set_id"),
+               func.min(ProductionSetItem.sort_order).label("lo"),
+               func.max(ProductionSetItem.sort_order).label("hi"),
+               func.sum(ProductionSetItem.pages).label("pages"))
+        .where(ProductionSetItem.production_set_id.in_(set_ids))
+        .group_by(ProductionSetItem.production_set_id)
+        .subquery()
+    )
+    first, last = aliased(ProductionSetItem), aliased(ProductionSetItem)
+    rows = (await db.execute(
+        select(span.c.set_id, first.bates_begin, last.bates_end, span.c.pages)
+        .select_from(span)
+        .join(first, and_(first.production_set_id == span.c.set_id, first.sort_order == span.c.lo))
+        .join(last, and_(last.production_set_id == span.c.set_id, last.sort_order == span.c.hi))
+    )).all()
+    return {sid: (begin, end, int(pages) if pages is not None else None)
+            for sid, begin, end, pages in rows}
 
 
 @router.get("/production-sets/{set_id}", response_model=ProductionSetOut)
@@ -520,6 +556,11 @@ async def render_production_set(
     drifted = await redaction_drift(db, ps, items)
     if drifted:
         raise HTTPException(status_code=409, detail=drift_message(drifted))
+    # Bates were numbered from the pages at lock; re-prepared pages would
+    # come out mis-stamped (even in a packaged set, re-rendered).
+    paged = await page_drift(db, items, locked_at=getattr(ps, "locked_at", None))
+    if paged:
+        raise HTTPException(status_code=409, detail=page_drift_message(paged))
     doc_ids = [i.document_id for i in items]
     if not doc_ids:
         raise HTTPException(status_code=422, detail="Production set has no members")
@@ -778,3 +819,77 @@ async def download_package(
     if link:
         return {"url": url}
     return RedirectResponse(url, status_code=307)
+
+
+@router.post("/production-sets/{set_id}/check-email-pages")
+async def check_set_email_pages(
+    set_id: int,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=0, le=200),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Lay the set's prepared emails out again and list those whose page
+    count would change. A chunk per call (time-boxed): ask again from
+    next_offset until it is null. limit=0 reports only imaging progress."""
+    ps = await _load_set(db, user, set_id, require_manager=True)
+    return await check_email_pages(db, ps, offset, limit)
+
+
+@router.post("/production-sets/{set_id}/reprepare-pages")
+async def reprepare_set_email_pages(
+    set_id: int,
+    body: ProductionSetReprepareRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Replace members' email page images with a fresh layout. The set's own
+    rendered pages and package are untouched; a new set produces the
+    corrected pages."""
+    ps = await _load_set(db, user, set_id, require_manager=True)
+    ids = list(dict.fromkeys(body.document_ids))
+    docs = (await db.execute(
+        select(Document)
+        .options(load_only(Document.id, Document.production_id, Document.bates_begin,
+                           Document.file_type, Document.image_paths, Document.imaged_from,
+                           Document.imaging_status, Document.imaging_requested_at))
+        # Another matter's documents read as unknown: no control number back.
+        .where(ids_match(Document.id, ids), Document.production_id == ps.production_id)
+    )).scalars().all()
+    refusals = await reprepare_refusals(db, ps, docs)
+    found = {d.id for d in docs}
+    refused = [{"document_id": str(i), "control_number": None, "reason": NOT_MEMBER}
+               for i in ids if i not in found]
+    refused += [{"document_id": str(d.id), "control_number": d.bates_begin, "reason": refusals[d.id]}
+                for d in docs if d.id in refusals]
+    allowed = [d for d in docs if d.id not in refusals]
+    # Notes stay on their old page numbers: record how many each one strands.
+    notes = await annotation_counts(db, [d.id for d in allowed])
+    audited = []
+    for doc in allowed:
+        audited.append({"id": str(doc.id), "control": doc.bates_begin,
+                        "pages_before": len(doc.image_paths or []),
+                        "annotations": notes.get(doc.id, 0)})
+        # page_count stays until imaging replaces it: render's page-drift
+        # guard compares it with what each set locked.
+        doc.image_paths, doc.ocr_paths = [], []
+        doc.header_regions = doc.imaged_from = None
+        imaging_router._queue(doc)
+    await log_action(db, user, "production_set_pages_reprepared", "production_set", str(set_id),
+                     production_id=ps.production_id,
+                     details={"queued": len(allowed), "refused": len(refused), "documents": audited})
+    # Commit before dispatch: the worker must see the queued rows.
+    await db.commit()
+    queued, failed_to_start = len(allowed), 0
+    if allowed:
+        try:
+            await imaging_router._dispatch([str(d.id) for d in allowed], user.id)
+        except Exception as e:
+            # Don't leave them queued with no task; a retry re-queues them.
+            logger.exception("Could not dispatch imaging for %d documents", len(allowed))
+            for doc in allowed:
+                doc.imaging_status = "failed"
+                doc.imaging_error = f"could not start: {e}"[:500]
+            await db.commit()
+            queued, failed_to_start = 0, len(allowed)
+    return {"queued": queued, "refused": refused, "failed_to_start": failed_to_start}

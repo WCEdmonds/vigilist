@@ -977,6 +977,47 @@ export interface ManifestReport {
   generated_at: string;
 }
 
+/** An email whose stored pages differ from what the current renderer lays out
+ *  (or that failed to lay out: `error` set, `pages_expected` null). */
+export interface EmailPageCheckRow {
+  document_id: string;
+  control_number: string;
+  produced_begin: string | null;
+  produced_end: string | null;
+  disposition: string | null;
+  pages_now: number;
+  pages_expected: number | null;
+  error: string | null;
+  can_reprepare: boolean;
+  /** Why it can't be re-prepared, when `can_reprepare` is false. */
+  reason: string | null;
+  /** Reviewer notes pinned to its pages: a new layout leaves them on the old page numbers. */
+  annotations: number;
+}
+
+/** "Prepare pages" progress over the set's emails. */
+export interface EmailPageImaging {
+  queued: number;
+  running: number;
+  failed: { document_id: string; control_number: string; error: string | null }[];
+}
+
+/** One chunk of the check; the caller loops until `next_offset` is null. */
+export interface EmailPageCheckResult {
+  total: number;
+  offset: number;
+  checked: number;
+  next_offset: number | null;
+  mismatched: EmailPageCheckRow[];
+  imaging: EmailPageImaging;
+}
+
+export interface ReprepareResult {
+  queued: number;
+  refused: { document_id: string; control_number: string | null; reason: string }[];
+  failed_to_start: number;
+}
+
 export const listProductionSets = (productionId: number) =>
   request<ProductionSetInfo[]>(`/api/productions/${productionId}/production-sets`);
 
@@ -1023,6 +1064,16 @@ export const getProductionSetManifest = (setId: number) =>
 
 export const packageProductionSet = (setId: number) =>
   request<{ documents: number }>(`/api/production-sets/${setId}/package`, { method: 'POST' });
+
+/** Lays `limit` of the set's prepared emails out again (time-boxed server
+ *  side, so `checked` can be fewer). `limit` 0 returns just the imaging state. */
+export const checkEmailPages = (setId: number, offset: number, limit: number, signal?: AbortSignal) =>
+  request<EmailPageCheckResult>(
+    `/api/production-sets/${setId}/check-email-pages?offset=${offset}&limit=${limit}`,
+    { method: 'POST', signal });
+
+export const reprepareEmailPages = (setId: number, documentIds: string[]) =>
+  request<ReprepareResult>(`/api/production-sets/${setId}/reprepare-pages`, json({ document_ids: documentIds }));
 
 async function authedBlob(url: string): Promise<Blob> {
   const headers: Record<string, string> = {};

@@ -1,6 +1,6 @@
 """Unit tests for metadata normalization + promotion (no DB, no network)."""
 
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 
 from app.services.metadata_normalize import derive_file_type, normalize_date, promote_record
 
@@ -34,6 +34,76 @@ def test_normalize_date_naive_treated_as_utc():
     assert d is not None
     assert d.hour == 9
     assert d.tzinfo is not None
+
+
+def test_normalize_date_fractional_seconds_with_offset():
+    d = normalize_date("2025-03-03T10:15:00.123456+00:00")
+    assert d == datetime(2025, 3, 3, 10, 15, 0, 123456, tzinfo=timezone.utc)
+    # converted to UTC like the whole-second form
+    d = normalize_date("2025-03-03T10:15:00.5-04:00")
+    assert d == datetime(2025, 3, 3, 14, 15, 0, 500000, tzinfo=timezone.utc)
+    assert d.tzinfo == timezone.utc
+
+
+def test_normalize_date_fractional_seconds_naive_is_utc():
+    for v in ("2025-03-03T10:15:00.123456", "2025-03-03 10:15:00.123456"):
+        assert normalize_date(v) == datetime(2025, 3, 3, 10, 15, 0, 123456, tzinfo=timezone.utc)
+    assert normalize_date("2025-03-03 10:15:00.1").microsecond == 100000
+
+
+def test_normalize_date_seven_digit_fraction_truncates_to_micros():
+    # .NET / Outlook exports carry 100ns ticks; microsecond precision is kept.
+    assert normalize_date("2025-03-03T10:15:00.1234567") == datetime(
+        2025, 3, 3, 10, 15, 0, 123456, tzinfo=timezone.utc)
+    assert normalize_date("2025-03-03T10:15:00.1234567-05:00") == datetime(
+        2025, 3, 3, 15, 15, 0, 123456, tzinfo=timezone.utc)
+
+
+def test_normalize_date_fractional_seconds_zulu():
+    assert normalize_date("2025-03-03T10:15:00.123Z") == datetime(
+        2025, 3, 3, 10, 15, 0, 123000, tzinfo=timezone.utc)
+
+
+def test_normalize_date_existing_formats_unchanged():
+    utc = timezone.utc
+    expected = {
+        "2026-07-16T13:45:00Z": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "2026-07-16T09:45:00-04:00": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "2026-07-16T09:45:00-0400": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "2026-07-16T13:45:00": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "2026-07-16 13:45:00": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "2026-07-16": datetime(2026, 7, 16, tzinfo=utc),
+        "07/16/2026 01:45:30 PM": datetime(2026, 7, 16, 13, 45, 30, tzinfo=utc),
+        "07/16/2026 01:45 PM": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "07/16/2026 13:45:30": datetime(2026, 7, 16, 13, 45, 30, tzinfo=utc),
+        "07/16/2026 13:45": datetime(2026, 7, 16, 13, 45, tzinfo=utc),
+        "07/16/2026": datetime(2026, 7, 16, tzinfo=utc),
+        "Mon, 20 Jul 2026 14:30:00 +0200": datetime(2026, 7, 20, 12, 30, tzinfo=utc),
+        "Mon, 20 Jul 2026 14:30:00 -0000": datetime(2026, 7, 20, 14, 30, tzinfo=utc),
+    }
+    for raw, want in expected.items():
+        got = normalize_date(raw)
+        assert got == want and got.tzinfo == utc, raw
+    for raw in ("", "   ", "not a date", "13/45/2026"):
+        assert normalize_date(raw) is None, raw
+
+
+def test_normalize_date_out_of_range_sentinel_is_none_not_an_error():
+    # Min/max placeholder dates whose offset pushes UTC past year 1 / 9999,
+    # with and without a fractional part.
+    for v in ("0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00",
+              "0001-01-01T00:00:00.0000000+05:30"):
+        assert normalize_date(v) is None, v
+    assert promote_record({"D": "9999-12-31T23:59:59-05:00"}, {"date_sent": "D"})[0] == {}
+
+
+def test_normalize_date_round_trips_pst_isoformat():
+    # pst_reader falls back to datetime.isoformat() of client_submit_time /
+    # delivery_time (naive, or aware) when an item has no transport headers.
+    naive = datetime(2025, 3, 3, 10, 15, 0, 123456)
+    assert normalize_date(naive.isoformat()) == naive.replace(tzinfo=timezone.utc)
+    aware = datetime(2025, 3, 3, 10, 15, 0, 7, tzinfo=timezone(timedelta(hours=-5)))
+    assert normalize_date(aware.isoformat()) == aware.astimezone(timezone.utc)
 
 
 def test_derive_file_type():

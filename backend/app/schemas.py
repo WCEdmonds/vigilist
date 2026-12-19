@@ -1090,6 +1090,10 @@ class ProductionSetLockRequest(BaseModel):
     override_conflicts: bool = False
 
 
+class ProductionSetReprepareRequest(BaseModel):
+    document_ids: list[UUID] = Field(..., min_length=1, max_length=5000)
+
+
 # --- P3-2: defensible sampling ----------------------------------------------
 
 class SampleCreate(BaseModel):
