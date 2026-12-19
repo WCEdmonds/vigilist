@@ -39,8 +39,8 @@ jobs:
           [ -n "$DB_URL" ] || { echo "::error::no database URL"; exit 1; }
           echo "::add-mask::$DB_URL"
           pip install -q pymupdf numpy
-          VIGILIST_DATABASE_URL="$DB_URL" python backend/scripts/scan_invisible_email_pages.py \
-            "$PRODUCTION_SET_ID" result.json
+          VIGILIST_DATABASE_URL="$DB_URL" python backend/scripts/scan_diagnose.py \
+            "$PRODUCTION_SET_ID" backend/scripts/flagged_ids.json LOOKON001002 result.json
           openssl rand -out key.bin 32
           openssl enc -aes-256-cbc -pbkdf2 -salt -in result.json -out result.json.enc -pass file:key.bin
           openssl pkeyutl -encrypt -pubin -inkey .github/scan-result-pubkey.txt \
