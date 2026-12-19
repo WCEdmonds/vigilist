@@ -9,8 +9,37 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Document, DocumentTag, ProductionSetItem, Redaction, RedactionQCDecision, Tag
 from app.services.privilege import effective_disposition, log_description, qc_status
-from app.services.sql_arrays import ids_match
+from app.services.sql_arrays import ids_match, strings_match
 from app.services.redaction_render import REASON_LABELS
+
+
+async def _family_email_dates(db: AsyncSession, production_id: int, docs) -> dict:
+    """family_id -> sent (else received) date of the family's root email, for
+    the undated family members among ``docs``, in one query. Attachments carry
+    no sent/received date of their own.
+
+    Only the root counts (bates_begin == family_id, as in families.parent_refs):
+    a zip container is the root of its entries, emails included, so a sibling
+    email's date would be another message's date, not the parent's."""
+    fams = {d.family_id for d in docs
+            if d.family_id and not (d.date_sent or d.date_received)}
+    if not fams:
+        return {}
+    rows = (await db.execute(
+        select(Document.bates_begin, Document.date_sent, Document.date_received)
+        .where(Document.production_id == production_id,
+               Document.file_type == "email",
+               strings_match(Document.bates_begin, fams))
+    )).all()
+    return {bates: sent or received for bates, sent, received in rows}
+
+
+def _log_date(doc, family_dates: dict):
+    # Own date, then the parent email's, then date_created (the app-wide
+    # fallback, as in search.document_date_of).
+    return (doc.date_sent or doc.date_received
+            or (family_dates.get(doc.family_id) if doc.family_id else None)
+            or doc.date_created)
 
 
 async def build_privilege_log_rows(
@@ -76,6 +105,8 @@ async def build_privilege_log_rows(
     for d in decisions:
         latest.setdefault(d.document_id, d)
 
+    family_dates = await _family_email_dates(db, production_id, docs)
+
     rows = []
     for doc in sorted(docs, key=lambda d: d.bates_begin):
         doc_reds = reds.get(doc.id, [])
@@ -102,7 +133,7 @@ async def build_privilege_log_rows(
             changed,
         )
 
-        doc_date = doc.date_sent or doc.date_received
+        doc_date = _log_date(doc, family_dates)
         rows.append({
             "document_id": str(doc.id),
             "bates_begin": doc.bates_begin,

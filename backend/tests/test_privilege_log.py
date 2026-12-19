@@ -1,7 +1,10 @@
 """Fake-session tests for privilege overrides + privilege log (P1-5)."""
 
 import asyncio
-from datetime import timedelta
+import csv
+import io
+import re
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -9,7 +12,7 @@ from fastapi import HTTPException
 
 import app.routers.privilege as rp
 from app.schemas import PrivilegeOverrideUpdate
-from app.services.privilege_log import build_privilege_log_rows
+from app.services.privilege_log import build_privilege_log_rows, privilege_log_csv
 from tests.fakes import TS, FakeResult, FakeSession, FakeUser
 
 
@@ -22,6 +25,8 @@ class FakeDoc:
         self.custodian = kw.get("custodian", "T. Owner")
         self.date_sent = kw.get("date_sent", TS)
         self.date_received = kw.get("date_received", None)
+        self.date_created = kw.get("date_created", None)
+        self.family_id = kw.get("family_id", None)
         self.email_from = kw.get("email_from", "alice@firm.com")
         self.email_to = kw.get("email_to", "bob@client.com")
         self.file_type = kw.get("file_type", "eml")
@@ -131,6 +136,129 @@ def test_log_qc_approved_reflected():
     )
     rows = asyncio.run(build_privilege_log_rows(db, 1))
     assert rows[0]["qc_status"] == "approved"
+
+
+# --- Row date: own date, else the family's root email, else date_created ---
+
+PARENT_SENT = datetime(2025, 3, 3, 10, 15, tzinfo=timezone.utc)
+CREATED = datetime(2024, 1, 2, 8, 0, tzinfo=timezone.utc)
+
+
+class _TableSession(FakeSession):
+    """Answers the parent-email lookup from ``table`` the way Postgres would
+    (file_type = :x AND <column> = ANY(:values)), so the test checks which
+    family member the query can reach, not just what a canned row says."""
+
+    def __init__(self, table, **kw):
+        super().__init__(**kw)
+        self.table = list(table)
+
+    async def execute(self, stmt, params=None):
+        sql = str(stmt)
+        if "documents.file_type = " not in sql:
+            return await super().execute(stmt, params)
+        self.executed.append(sql)
+        bound = stmt.compile().params
+        col = re.search(r"documents\.(\w+) = ANY", sql).group(1)
+        values = next(v for v in bound.values() if isinstance(v, list))
+        hits = [d for d in self.table
+                if d.file_type == bound["file_type_1"] and getattr(d, col) in values]
+        return FakeResult(rows=[tuple(getattr(d, c.name) for c in stmt.selected_columns)
+                                for d in hits])
+
+
+def _dated_db(docs, others=()):
+    """``docs`` are logged; the lookup sees them plus the production's ``others``."""
+    log = _log_db([(d.id, "Attorney-Client") for d in docs], [], docs)
+    return _TableSession([*docs, *others], responders=log.responders)
+
+
+def _email(bates, family_id, sent=None, received=None):
+    return FakeDoc(uuid4(), bates_begin=bates, family_id=family_id, file_type="email",
+                   date_sent=sent, date_received=received)
+
+
+def _undated(bates, family_id=None, **kw):
+    return FakeDoc(uuid4(), bates_begin=bates, family_id=family_id, date_sent=None,
+                   email_from=None, email_to=None, file_type="pdf", **kw)
+
+
+def _parent_lookups(db):
+    return [s for s in db.executed if "documents.file_type = " in s]
+
+
+def test_log_attachment_takes_the_parent_email_date():
+    att = _undated("ACME 000001 .0001", "ACME 000001", date_created=CREATED)
+    db = _dated_db([att], [_email("ACME 000001", "ACME 000001", sent=PARENT_SENT)])
+    r = asyncio.run(build_privilege_log_rows(db, 1))[0]
+    assert r["doc_date"] == "2025-03-03"
+    assert "dated 2025-03-03" in r["description"]
+    assert r["generated_description"] == r["description"]
+    lookup = _parent_lookups(db)
+    assert len(lookup) == 1 and "documents.bates_begin = ANY (" in lookup[0]
+
+
+def test_log_family_date_comes_only_from_the_root_email():
+    later = datetime(2025, 4, 1, tzinfo=timezone.utc)
+    att = _undated("ACME 000002 .0001", "ACME 000002")
+    others = [
+        _email("ACME 000002", "ACME 000002", received=PARENT_SENT),  # root: received only
+        _email("ACME 000002 .0002", "ACME 000002", sent=later),       # embedded email
+    ]
+    rows = asyncio.run(build_privilege_log_rows(_dated_db([att], others), 1))
+    assert rows[0]["doc_date"] == "2025-03-03"
+
+
+def test_log_zip_family_member_never_takes_a_sibling_emails_date():
+    # A zip container is the family root of every entry, emails included, so
+    # no member email is the parent of the zip's other entries.
+    att = _undated("ACME 000010 .0002 .0001", "ACME 000010")  # b.eml's attachment
+    notes = _undated("ACME 000010 .0003", "ACME 000010", date_created=CREATED)
+    others = [
+        FakeDoc(uuid4(), bates_begin="ACME 000010", family_id="ACME 000010",
+                file_type="zip", date_sent=None),
+        _email("ACME 000010 .0001", "ACME 000010", sent=datetime(2023, 1, 2, tzinfo=timezone.utc)),
+        _email("ACME 000010 .0002", "ACME 000010", sent=datetime(2025, 6, 30, tzinfo=timezone.utc)),
+    ]
+    db = _dated_db([att, notes], others)
+    rows = asyncio.run(build_privilege_log_rows(db, 1))
+    assert [r["doc_date"] for r in rows] == [None, "2024-01-02"]
+    assert "2023-01-02" not in rows[0]["description"]
+    assert len(_parent_lookups(db)) == 1                     # one query for all families
+
+
+def test_log_own_date_wins_over_the_family_date():
+    own = datetime(2025, 5, 6, tzinfo=timezone.utc)
+    sent = FakeDoc(uuid4(), bates_begin="ACME 000004 .0001", family_id="ACME 000004", date_sent=own)
+    received = FakeDoc(uuid4(), bates_begin="ACME 000004 .0002", family_id="ACME 000004",
+                       date_sent=None, date_received=own)
+    db = _dated_db([sent, received], [_email("ACME 000004", "ACME 000004", sent=PARENT_SENT)])
+    rows = asyncio.run(build_privilege_log_rows(db, 1))
+    assert [r["doc_date"] for r in rows] == ["2025-05-06", "2025-05-06"]
+    assert _parent_lookups(db) == []                         # nothing needed the family
+
+
+def test_log_no_family_and_no_dates_falls_back_to_date_created():
+    doc = FakeDoc(uuid4(), date_sent=None, date_created=CREATED)
+    db = _dated_db([doc])
+    r = asyncio.run(build_privilege_log_rows(db, 1))[0]
+    assert r["doc_date"] == "2024-01-02"
+    assert "dated 2024-01-02" in r["description"]
+    assert _parent_lookups(db) == []
+
+
+def test_log_family_without_a_dated_parent_falls_back_to_date_created():
+    att = _undated("ACME 000005 .0001", "ACME 000005", date_created=CREATED)
+    db = _dated_db([att], [_email("ACME 000005", "ACME 000005")])
+    assert asyncio.run(build_privilege_log_rows(db, 1))[0]["doc_date"] == "2024-01-02"
+
+
+def test_log_undated_document_has_no_date():
+    att = _undated("ACME 000006 .0001", "ACME 000006")
+    r = asyncio.run(build_privilege_log_rows(_dated_db([att]), 1))[0]
+    assert r["doc_date"] is None
+    assert "dated" not in r["description"]
+    assert list(csv.reader(io.StringIO(privilege_log_csv([r]))))[1][2] == ""
 
 
 # --- PUT /documents/{id}/privilege ----------------------------------------
@@ -285,7 +413,7 @@ from app.services.privilege_log import build_set_privilege_log_rows, privilege_l
 class FakeSet:
     id = 6
     production_id = 1
-    prefix = "LOOKON"
+    prefix = "PROD"
 
 
 class FakeItem:
@@ -305,17 +433,17 @@ def _set_db(items, tagged_rows, docs):
 
 def test_set_log_keeps_what_the_lock_withheld_even_if_the_tag_was_removed():
     a, b = uuid4(), uuid4()
-    docs = [FakeDoc(a, bates_begin="LOM 000001 -0002"), FakeDoc(b, bates_begin="LOM 000001 -0001")]
-    items = [FakeItem(a, "withhold", "LOOKON000642", 2), FakeItem(b, "withhold", "LOOKON000641", 1)]
+    docs = [FakeDoc(a, bates_begin="ACME 000001 -0002"), FakeDoc(b, bates_begin="ACME 000001 -0001")]
+    items = [FakeItem(a, "withhold", "PROD000642", 2), FakeItem(b, "withhold", "PROD000641", 1)]
     rows = asyncio.run(build_set_privilege_log_rows(_set_db(items, [], docs), FakeSet()))
-    assert [r["produced_bates_begin"] for r in rows] == ["LOOKON000641", "LOOKON000642"]  # produced order
+    assert [r["produced_bates_begin"] for r in rows] == ["PROD000641", "PROD000642"]  # produced order
     assert all(r["disposition"] == "withhold" for r in rows)
-    assert rows[0]["bates_begin"] == "LOM 000001 -0001"  # control number kept alongside
+    assert rows[0]["bates_begin"] == "ACME 000001 -0001"  # control number kept alongside
 
 
 def test_set_log_leaves_off_a_document_produced_in_full_even_if_tagged_later():
     a = uuid4()
-    items = [FakeItem(a, "produce", "LOOKON000641", 1)]
+    items = [FakeItem(a, "produce", "PROD000641", 1)]
     rows = asyncio.run(build_set_privilege_log_rows(
         _set_db(items, [(a, "Attorney-Client")], [FakeDoc(a)]), FakeSet()))
     assert rows == []
@@ -335,13 +463,13 @@ def test_empty_set_has_an_empty_log():
 
 
 def test_set_csv_uses_produced_numbers_with_the_control_number_alongside():
-    row = {"bates_begin": "LOM 000001 -0001", "bates_end": "LOM 000001 -0001",
-           "produced_bates_begin": "LOOKON000641", "produced_bates_end": "LOOKON000641",
+    row = {"bates_begin": "ACME 000001 -0001", "bates_end": "ACME 000001 -0001",
+           "produced_bates_begin": "PROD000641", "produced_bates_end": "PROD000641",
            "doc_date": "2023-01-04", "custodian": "J. Doe", "author": "a@x.com",
            "recipients": "b@x.com", "file_type": "email", "disposition": "withhold",
            "basis": ["Attorney-Client"], "description": "Email withheld.", "qc_status": "not_applicable"}
     produced = list(csv.reader(io.StringIO(privilege_log_csv([row], produced=True))))
     assert produced[0][0] == "Bates Begin" and produced[0][-1] == "Control Number"
-    assert produced[1][0] == "LOOKON000641" and produced[1][-1] == "LOM 000001 -0001"
+    assert produced[1][0] == "PROD000641" and produced[1][-1] == "ACME 000001 -0001"
     matter = list(csv.reader(io.StringIO(privilege_log_csv([row]))))
-    assert matter[0][-1] == "Redaction QC" and matter[1][0] == "LOM 000001 -0001"
+    assert matter[0][-1] == "Redaction QC" and matter[1][0] == "ACME 000001 -0001"
