@@ -3,7 +3,7 @@ import {
   addProductionSetDocuments, createProductionSet, deleteProductionSet, getProducedPdfLink,
   getProductionPackageLink, getProductionSet, getProductionSetManifest, getProductionSetMembers,
   createTag, getProductionSetValidation, lockProductionSet, packageProductionSet, preparePagesBulk,
-  renderProductionSet, startDownload, unlockProductionSet,
+  REPREPARE_BATCH, renderProductionSet, reprepareEmailPages, startDownload, unlockProductionSet,
   type ManifestReport, type ProductionSetInfo, type ProductionSetMember,
   type ValidationConflict, type ValidationReport,
 } from '../api/client';
@@ -38,6 +38,7 @@ const CONFLICT_LABELS: Record<string, string> = {
   attachment_names_redacted: 'Attachment names are redacted on the parent email, but this attachment ships its filename',
   inline_withheld: 'Image shown inside a produced email is privileged, redacted or withheld',
   inline_designation: 'Image shown inside a produced email carries a legend the email doesn\'t',
+  inline_outdated: 'Email laid out before inline images were drawn: its small images would be produced as pages of their own',
 };
 
 // Validation lists that inform rather than conflict: shown as their own
@@ -204,6 +205,8 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   const [excludeReceived, setExcludeReceived] = useState(true);
   const [lastAdd, setLastAdd] = useState('');
   const [overrideConflicts, setOverrideConflicts] = useState(false);
+  // Progress, then what the last "Re-prepare N emails" did.
+  const [reprepareNote, setReprepareNote] = useState('');
   const [showPrivilegeLog, setShowPrivilegeLog] = useState(false);
 
   const currentSetId = set?.id ?? (typeof setId === 'number' ? setId : null);
@@ -282,7 +285,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     setValidation({ qc_pending: [], privilege_produce: [], no_images: [], received_document: [],
                     needs_pages: [], redactions_overridden: [], attachment_names_redacted: [],
                     inline_withheld: [], inline_designation: [], auto_native: [],
-                    inline_omitted: [], total: 0 });
+                    inline_omitted: [], inline_outdated: [], total: 0 });
   });
 
   const handleAdd = (body: { document_ids?: string[]; tag_id?: number }) => run(async () => {
@@ -335,8 +338,65 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     return () => window.clearInterval(timer);
   }, [preparing, currentSetId]);
 
+  // Emails laid out before inline images were drawn: queue new pages for
+  // them straight from validation's list. Nothing is laid out in the request
+  // (the worker does it), so no email can outlast the proxy here. The server
+  // refuses any it may not re-prepare and says why; the rest join "needs
+  // pages" until their jobs finish.
+  const handleReprepareOutdated = async (items: ValidationConflict[]) => {
+    if (!currentSetId || items.length === 0 || busy) return;
+    const noted = items.filter(c => (c.annotations ?? 0) > 0).length;
+    if (!window.confirm(
+      `Lay out ${plural(items.length, 'email')} again, drawing their inline images?\n\n`
+      + 'Their page images are replaced; sets already packaged keep the pages they delivered. '
+      + 'This draft can be locked once the new pages are prepared. An email that can’t be laid '
+      + 'out again shows as failed: retry it or take it out of the set before locking.'
+      + (noted ? `\n\n${plural(noted, 'email')} ${noted === 1 ? 'has' : 'have'} reviewer notes pinned to pages. `
+        + 'The notes keep their old page number and position, so they may land on the wrong page or on none.' : ''),
+    )) return;
+    const ids = items.map(c => c.document_id);
+    setBusy(true);
+    setError('');
+    let sent = 0;
+    let queued = 0;
+    let failed = 0;
+    let stopped = '';
+    const refused = new Map<string, number>();
+    setReprepareNote(`Queuing 0/${ids.length}…`);
+    try {
+      for (let i = 0; i < ids.length; i += REPREPARE_BATCH) {
+        const batch = ids.slice(i, i + REPREPARE_BATCH);
+        const r = await reprepareEmailPages(currentSetId, batch);
+        sent += batch.length;
+        queued += r.queued;
+        failed += r.failed_to_start;
+        for (const x of r.refused) refused.set(x.reason, (refused.get(x.reason) ?? 0) + 1);
+        setReprepareNote(`Queuing ${sent}/${ids.length}…`);
+      }
+    } catch (e) {
+      stopped = e instanceof Error ? e.message : String(e);
+    }
+    const parts = [`Queued ${plural(queued, 'email')} for new pages.`];
+    if (failed) parts.push(`${failed} couldn’t be started.`);
+    for (const [reason, n] of [...refused.entries()].sort((a, b) => b[1] - a[1])) {
+      parts.push(`${n} refused: ${reason}.`);
+    }
+    if (stopped) {
+      parts.push(`Stopped after ${sent} of ${ids.length} (${stopped}); the request that failed may `
+        + 'have queued some. Click Re-prepare again for the rest.');
+    }
+    setReprepareNote(parts.join(' '));
+    try {
+      setValidation(await getProductionSetValidation(currentSetId));
+    } catch (e) {
+      console.warn('validation refresh failed:', e);
+    }
+    setBusy(false);
+  };
+
   const handleUnlock = () => run(async () => {
     if (!currentSetId) return;
+    setReprepareNote('');
     const omitted = set?.omitted_count ?? 0;
     if (!window.confirm('Unlocking releases the Bates numbers and discards rendered pages.'
       + (omitted ? ` The ${plural(omitted, 'attachment')} left out (shown inside their email) go back into the set.` : '')
@@ -347,6 +407,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
 
   const handleLock = () => run(async () => {
     if (!currentSetId) return;
+    setReprepareNote('');
     await lockProductionSet(currentSetId, overrideConflicts);
     await refresh(currentSetId);
   });
@@ -768,6 +829,14 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                         <div className="pb-conflict-title">
                           {CONFLICT_LABELS[category] ?? category} <span className="pb-conflict-n">{items.length}</span>
                         </div>
+                        {category === 'inline_outdated' && (
+                          <div className="pb-actions">
+                            <button type="button" className="btn btn-secondary btn-xs" disabled={busy}
+                              onClick={() => handleReprepareOutdated(items)}>
+                              Re-prepare {plural(items.length, 'email')}
+                            </button>
+                          </div>
+                        )}
                         <ul className="pb-conflict-list">
                           {items.slice(0, 25).map(c => (
                             <li key={`${category}-${c.document_id}-${c.attachment_document_id ?? ''}`}>
@@ -787,11 +856,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                     </label>
                   </div>
                 )}
-                {set.omit_inline_attachments && (
-                  <p className="sf-note">
-                    Emails prepared before inline images were drawn keep their images as pages of their own until re-prepared: run Check email pages below before locking.
-                  </p>
-                )}
+                {/* Outside the conflict list: once queued, those emails move to
+                    "needs pages" and their category is gone. */}
+                {reprepareNote && <p className="sf-note" role="status">{reprepareNote}</p>}
               </section>
 
               {/* Before lock is where a new set's emails get fresh pages: a
