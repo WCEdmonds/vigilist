@@ -17,6 +17,7 @@ Run by .github/workflows/reprepare-email-pages.yml with the API service's
 configuration. The repository is public: this prints counts only.
 
 Usage: python reprepare_set_email_pages.py <production_set_id> <expected>
+       python reprepare_set_email_pages.py <production_set_id> --dated
 """
 
 import asyncio
@@ -162,10 +163,59 @@ async def main(set_id: int, expected: int) -> None:
     gate(len(fewer) == expected, f"expected {expected} emails to shrink, found {len(fewer)}")
     gate(all(meta[d][0] == "produce" and not meta[d][1] for d, _, _ in fewer),
          "some of them were not produced in full as images")
-    await reprepare(set_id, info, fewer)
+    await reprepare(set_id, info, fewer, "pages laid out before #151 included whitespace-only pages")
 
 
-async def reprepare(set_id: int, info: dict, fewer: list) -> None:
+async def main_dated(set_id: int) -> None:
+    """--dated: re-prepare the set's produced emails whose date_sent the
+    restore job (restore_pst_email_dates.py) filled after they were imaged,
+    so their header shows the Date line. Page counts may grow by a line's
+    worth; the set's own package is stored separately and is not touched."""
+    gate(tasks.is_configured(), "Cloud Tasks is not configured")
+    info, rows = await _candidates(set_id)
+    async with async_session() as db:
+        entry = (await db.execute(
+            select(AuditLog).where(AuditLog.production_id == info["production_id"],
+                                   AuditLog.action == "documents_email_dates_restored")
+            .order_by(AuditLog.id.desc()).limit(1)
+        )).scalar_one_or_none()
+        gate(entry is not None, "no date restore has run for this production")
+        restored = {d["id"] for d in entry.details.get("documents") or []}
+        reprepared = (await db.execute(
+            select(AuditLog.details).where(AuditLog.production_id == info["production_id"],
+                                           AuditLog.action == "production_set_pages_reprepared",
+                                           AuditLog.id > entry.id)
+        )).scalars().all()
+    done = {d["id"] for det in reprepared for d in det.get("documents") or []}
+    picked = [(did, disp, native, pages) for did, disp, native, pages in rows
+              if str(did) in restored and str(did) not in done]
+    print(f"prepared emails in the set: {len(rows)}; dated by the restore since imaging: {len(picked)}")
+    gate(len(picked) > 0, "nothing to re-prepare")
+    gate(all(disp == "produce" and not native for _, disp, native, _ in picked),
+         "some of them were not produced in full as images")
+    meta = {did: pages for did, _, _, pages in picked}
+    ids = list(meta)
+    out, errors = [], 0
+    with ProcessPoolExecutor(max_workers=os.cpu_count() or 2, initializer=_quiet,
+                             mp_context=multiprocessing.get_context("spawn")) as pool:
+        for k in range(0, len(ids), CHUNK):
+            chunk = ids[k:k + CHUNK]
+            jobs = await _load_chunk(info["production_id"], chunk)
+            gate(len(jobs) == len(chunk), "documents changed while checking")
+            gate(all(jobs[i][0]["date_sent"] is not None for i in chunk), "a date is missing")
+            for did, new in zip(chunk, pool.map(_page_count, [jobs[i] for i in chunk])):
+                if new is None:
+                    errors += 1
+                else:
+                    out.append((did, meta[did], new))
+    grew = sum(1 for _, old, new in out if new > old)
+    print(f"laid out: {len(out)}; pages grow on {grew}; could not lay out: {errors}")
+    gate(errors == 0, "some emails could not be laid out")
+    await reprepare(set_id, info, out, "date_sent restored after the pages were made; "
+                                       "re-prepared so the header shows the date")
+
+
+async def reprepare(set_id: int, info: dict, fewer: list, reason: str) -> None:
     ids = [d for d, _, _ in fewer]
     before = {d: (old, new) for d, old, new in fewer}
     async with async_session() as db:
@@ -209,7 +259,7 @@ async def reprepare(set_id: int, info: dict, fewer: list) -> None:
                 "queued": len(docs),
                 "run_by": "one-off maintenance job, not an in-app action (user_id is the "
                           "set's locker only because the column requires a user)",
-                "reason": "pages laid out before #151 included whitespace-only pages",
+                "reason": reason,
                 "documents": [{"id": str(d.id), "control": d.bates_begin,
                                "pages_before": before[d.id][0], "pages_expected": before[d.id][1]}
                               for d in sorted(docs, key=lambda x: x.bates_begin)],
@@ -258,7 +308,10 @@ async def reprepare(set_id: int, info: dict, fewer: list) -> None:
 if __name__ == "__main__":
     _quiet()
     try:
-        asyncio.run(main(int(sys.argv[1]), int(sys.argv[2])))
+        if sys.argv[2] == "--dated":
+            asyncio.run(main_dated(int(sys.argv[1])))
+        else:
+            asyncio.run(main(int(sys.argv[1]), int(sys.argv[2])))
     except Abort as e:
         print(f"STOPPED: {e}")
         sys.exit(1)
