@@ -1,11 +1,10 @@
-# One-off maintenance (public repository: counts only). Current step, WRITES
-# (approved by the matter owner): re-read the production's source PSTs and fill
-# the dates ingest dropped (backend/scripts/restore_pst_email_dates.py --apply;
-# only empty dates, every gate must pass, audit-logged), then re-prepare the
-# set's produced emails whose date was restored so their header shows it
-# (reprepare_set_email_pages.py --dated), then wait for imaging. Runs only on
+# One-off maintenance (public repository). Current step, READ-ONLY: list the
+# set members whose email date was restored (backend/scripts/
+# restored_dates_report.py) so they can be re-checked against the production's
+# date limits. The list is encrypted on the runner to a key held only by the
+# operator before it is uploaded; the log shows counts only. Runs only on
 # pushes to this branch, never on main; delete the branch once done.
-name: Restore email dates (one-off) - write
+name: Restored-date members report (one-off, encrypted)
 
 on:
   push:
@@ -19,7 +18,7 @@ concurrency:
 jobs:
   reprepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -39,14 +38,11 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: ${{ env.PROJECT_ID }}
-      - name: Free disk for the PST download
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h / /mnt 2>/dev/null | tail -n +2 | awk '{print $6, "free", $4}'
       - name: Install
-        working-directory: backend
-        run: pip install -q -r requirements.txt
-      - name: Restore email dates, then re-prepare the produced emails that got one
+        run: |
+          pip install -q "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.30" "pydantic-settings>=2.7" \
+            "pgvector>=0.3" "google-cloud-storage>=2.18"
+      - name: Report (encrypted) and counts
         working-directory: backend
         run: |
           set -euo pipefail
@@ -61,9 +57,32 @@ jobs:
                        + "export \(.name)=\(.value | @sh)"' > "$ENV_FILE"
           grep -q '^export VIGILIST_DATABASE_URL=' "$ENV_FILE" || { echo "::error::no database URL"; exit 1; }
           source "$ENV_FILE"
-          echo "### 1. restore dates"
-          python scripts/restore_pst_email_dates.py "$PRODUCTION_SET_ID" --apply
-          echo "### 2. re-prepare produced emails that got a date"
-          python scripts/reprepare_set_email_pages.py "$PRODUCTION_SET_ID" --dated
-          echo "### 3. wait for imaging"
-          python scripts/reprepare_status.py "$PRODUCTION_SET_ID" 40
+          OUT="$RUNNER_TEMP/report"
+          mkdir -p "$OUT"
+          python scripts/restored_dates_report.py "$PRODUCTION_SET_ID" "$OUT/report.csv"
+          cat > "$OUT/pub.pem" <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAoRThPEK+qn7hRldSt/gA
+          MH0ML/ZmwLqtiu35z5szgUQ0Yl/WGi27aLQqcVU7L3S2L0q1arKkEYQBRNz1NWgQ
+          laQzT60SQwqcRGq+TPk0/GUcetFwq85tlP0stKiOJpy9PP7rHj3Avtf7tN/5wP90
+          TGqOMcpjv7RS+qfCpC14OlQLbhHB/o9l7UEHFGlnVY3frmlu+ZGJctxvKqRcFTpS
+          U7Dkp24NwQ5tOq53gmaBxk6cOXhDoetGOpg/R8M9CDEG0dBkomuCfpOx+KJBVsLu
+          2NgmPe+RBA9V9Sx6nlyBZIMcEbCy6EbI1I0ikn1Q+wCD3P3HRwAqxErioGiJ6Xl/
+          AMQ9ukGKDpa+SqyqWMSEEHekhdCC0L1byk9w8tgE8yNt/Dol6GmWOCawkKyGkjXM
+          Dq9Hg0fM+hTwf2YWbheyC+EVgVaasTPV4/bohU58R1aW2VfRXvflibTKN+QSpMZU
+          sq4JJSNBAiDMODi8+RrfERmZOYOvKWa6DKpXPAjdqMirV7dNmhVLZhqNeKOI9mpo
+          9ky/lVUSdcrYSu25kPlr4xQLaSrLH4FmgYYL5Grm8sTQE6p+sIc9CqHPsYyNB1n9
+          yKKKSlVsFIPGu95TBkOMNYz/NurJwuzkKSvbZnq6OIKrAFG7GTO+HnWURXDma1WA
+          816Wh5Wkv3lVewS5W+OjMasCAwEAAQ==
+          -----END PUBLIC KEY-----
+          PEM
+          openssl rand -hex 32 > "$OUT/k"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$OUT/report.csv" -out "$OUT/report.csv.enc" -pass file:"$OUT/k"
+          openssl pkeyutl -encrypt -pubin -inkey "$OUT/pub.pem" -pkeyopt rsa_padding_mode:oaep -in "$OUT/k" -out "$OUT/k.enc"
+          shred -u "$OUT/report.csv" "$OUT/k"
+          mkdir -p "$GITHUB_WORKSPACE/enc" && mv "$OUT/report.csv.enc" "$OUT/k.enc" "$GITHUB_WORKSPACE/enc/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-enc
+          path: enc/
+          retention-days: 1
