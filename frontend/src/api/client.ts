@@ -565,6 +565,13 @@ export const updatePrivilege = (
 export const exportPrivilegeLogCsv = (productionId: number) =>
   downloadCsv(`/api/export/privilege-log/csv?production_id=${productionId}`, 'privilege_log.csv');
 
+/** The log to serve with one production set, keyed by its produced Bates numbers. */
+export const getSetPrivilegeLog = (setId: number) =>
+  request<PrivilegeLogRow[]>(`/api/production-sets/${setId}/privilege-log`);
+
+export const exportSetPrivilegeLogCsv = (setId: number, prefix: string) =>
+  downloadCsv(`/api/production-sets/${setId}/privilege-log/csv`, `privilege_log_${prefix || 'production'}.csv`);
+
 export const findSimilar = (docId: string) =>
   request<{ source_id: string; search_terms: string; results: SearchResult[]; total: number }>(
     `/api/ai/find-similar/${docId}`, { method: 'POST' }

@@ -8,6 +8,7 @@ import {
   type ValidationConflict, type ValidationReport,
 } from '../api/client';
 import type { Tag } from '../types';
+import PrivilegeLog from './PrivilegeLog';
 
 interface Props {
   productionId: number;
@@ -91,6 +92,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   const [excludeReceived, setExcludeReceived] = useState(true);
   const [lastAdd, setLastAdd] = useState('');
   const [overrideConflicts, setOverrideConflicts] = useState(false);
+  const [showPrivilegeLog, setShowPrivilegeLog] = useState(false);
 
   const currentSetId = set?.id ?? (typeof setId === 'number' ? setId : null);
 
@@ -255,12 +257,15 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     : [];
   const conflictTotal = validation?.total ?? 0;
 
-  // Esc closes, as the overlay click does — but not mid-request.
+  // Esc closes, as the overlay click does — but not mid-request, and not
+  // while the privilege log is open on top (its own Esc closes just it).
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy && !showPrivilegeLog) onClose();
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, onClose]);
+  }, [busy, onClose, showPrivilegeLog]);
 
   const firstBates = `${prefix}${String(startNumber).padStart(padding, '0')}`;
   // Why "Create draft" is unavailable, said next to it rather than left as a grey bar.
@@ -612,10 +617,22 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
         {set && set.status === 'locked' && (
           <div className="pb-body">
             {error && <div className="pb-alert" role="alert">{error}</div>}
+            {showPrivilegeLog && (
+              <PrivilegeLog
+                productionId={productionId}
+                productionSet={{ id: set.id, name: set.name, prefix: set.prefix }}
+                onClose={() => setShowPrivilegeLog(false)}
+                onOpenDocument={id => { setShowPrivilegeLog(false); onOpenDoc(id); }}
+              />
+            )}
 
             <section className="sf-section" aria-labelledby="pb-sum-title">
               <div className="sf-head">
                 <h3 className="sf-title" id="pb-sum-title">Summary</h3>
+                <button type="button" className="sf-clear" onClick={() => setShowPrivilegeLog(true)}
+                  title="The privilege log to serve with this production, by produced Bates number">
+                  Privilege log
+                </button>
                 {(set.package_status === 'not_started' || set.package_status === 'error') && set.render_status !== 'rendering' && (
                   <button type="button" className="sf-clear" disabled={busy} onClick={handleUnlock}
                     title="Back to draft: releases the Bates numbers and discards rendered pages">

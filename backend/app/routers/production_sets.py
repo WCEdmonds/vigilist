@@ -1,11 +1,12 @@
 """Production sets: deliverable volumes with draft->lock Bates assignment (P2-1)."""
 
 import logging
+import re
 from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import delete as sa_delete, func, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +41,7 @@ from app.services.oidc import verify_cloud_tasks_request
 from app.services.privilege import effective_disposition
 from app.services.production_export import compute_manifest, package_set
 from app.services.production_render import finalize_if_complete, render_batch
+from app.services.privilege_log import build_set_privilege_log_rows, privilege_log_csv
 from app.services.production_validation import NON_OVERRIDABLE, chosen_native, compute_conflicts
 from app.services.redaction_drift import drift_message, redaction_drift
 from app.services.storage import delete_prefix, get_signed_url
@@ -647,6 +649,34 @@ async def get_produced_pdf(
     if link:
         return {"url": url}
     return RedirectResponse(url, status_code=307)
+
+
+@router.get("/production-sets/{set_id}/privilege-log")
+async def get_set_privilege_log(
+    set_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The privilege log to serve with this production: its withheld and
+    redacted members, keyed by their produced Bates numbers."""
+    ps = await _load_set(db, user, set_id)
+    return await build_set_privilege_log_rows(db, ps)
+
+
+@router.get("/production-sets/{set_id}/privilege-log/csv")
+async def export_set_privilege_log_csv(
+    set_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    ps = await _load_set(db, user, set_id)
+    rows = await build_set_privilege_log_rows(db, ps)
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", ps.prefix or "production").strip("_") or "production"
+    return Response(
+        content=privilege_log_csv(rows, produced=True),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="privilege_log_{name}.csv"'},
+    )
 
 
 @router.get("/production-sets/{set_id}/manifest")

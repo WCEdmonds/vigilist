@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Document, DocumentTag, Redaction, RedactionQCDecision, Tag
+from app.models import Document, DocumentTag, ProductionSetItem, Redaction, RedactionQCDecision, Tag
 from app.services.privilege import effective_disposition, log_description, qc_status
 from app.services.sql_arrays import ids_match
 from app.services.redaction_render import REASON_LABELS
 
 
-async def build_privilege_log_rows(db: AsyncSession, production_id: int) -> list[dict]:
+async def build_privilege_log_rows(
+    db: AsyncSession, production_id: int, *,
+    doc_ids: set | None = None, dispositions: dict | None = None,
+) -> list[dict]:
+    """Log rows for the matter: every withheld or redacted document.
+
+    ``doc_ids`` limits the log to those documents. ``dispositions`` (document
+    id -> disposition) replaces the derived disposition — a locked production
+    set's snapshot of what was actually produced, which must stay on the log
+    even if a tag changed after lock.
+    """
+    dispositions = dispositions or {}
     tagged = (await db.execute(
         select(Document.id, Tag.name)
         .join(DocumentTag, DocumentTag.document_id == Document.id)
@@ -38,7 +51,10 @@ async def build_privilege_log_rows(db: AsyncSession, production_id: int) -> list
         )
     )).scalars().all()
 
-    candidate_ids = set(tag_names) | set(reds) | {d.id for d in override_docs}
+    candidate_ids = (set(tag_names) | set(reds) | {d.id for d in override_docs}
+                     | {d for d, v in dispositions.items() if v not in (None, "produce")})
+    if doc_ids is not None:
+        candidate_ids &= set(doc_ids)
     if not candidate_ids:
         return []
 
@@ -63,7 +79,7 @@ async def build_privilege_log_rows(db: AsyncSession, production_id: int) -> list
     rows = []
     for doc in sorted(docs, key=lambda d: d.bates_begin):
         doc_reds = reds.get(doc.id, [])
-        disposition = effective_disposition(
+        disposition = dispositions.get(doc.id) or effective_disposition(
             has_privilege_tag=doc.id in tag_names,
             has_redactions=bool(doc_reds),
             override=doc.privilege_disposition,
@@ -112,3 +128,57 @@ async def build_privilege_log_rows(db: AsyncSession, production_id: int) -> list
             "qc_status": status,
         })
     return rows
+
+
+async def build_set_privilege_log_rows(db: AsyncSession, ps) -> list[dict]:
+    """The log to serve with one production set: only its withheld and
+    redacted members, keyed by the Bates numbers they were produced under.
+
+    Once the set is locked, each member's disposition is the lock-time
+    snapshot (what actually went out), not one re-derived from today's tags.
+    Before lock, dispositions are derived as usual and there are no produced
+    Bates numbers yet (``produced_bates_begin`` is None).
+    """
+    items = (await db.execute(
+        select(ProductionSetItem).where(ProductionSetItem.production_set_id == ps.id)
+    )).scalars().all()
+    if not items:
+        return []
+    by_doc = {i.document_id: i for i in items}
+    snapshot = {i.document_id: i.disposition for i in items if i.disposition}
+    rows = await build_privilege_log_rows(
+        db, ps.production_id, doc_ids=set(by_doc), dispositions=snapshot)
+    for row in rows:
+        item = by_doc[UUID(row["document_id"])]
+        row["produced_bates_begin"] = item.bates_begin
+        row["produced_bates_end"] = item.bates_end
+    # Produced order once numbered; control-number order before that.
+    rows.sort(key=lambda r: (by_doc[UUID(r["document_id"])].sort_order is None,
+                             by_doc[UUID(r["document_id"])].sort_order or 0,
+                             r["bates_begin"]))
+    return rows
+
+
+CSV_HEADER = ["Bates Begin", "Bates End", "Date", "Custodian", "Author", "Recipients",
+              "Doc Type", "Disposition", "Privilege Basis", "Description", "Redaction QC"]
+
+
+def privilege_log_csv(rows: list[dict], produced: bool = False) -> str:
+    """CSV text of a privilege log. ``produced``: Bates columns carry the
+    production's numbers, with the internal control number alongside."""
+    import csv
+    import io
+
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(CSV_HEADER + (["Control Number"] if produced else []))
+    for r in rows:
+        begin, end = ((r.get("produced_bates_begin") or "", r.get("produced_bates_end") or "")
+                      if produced else (r["bates_begin"], r["bates_end"]))
+        writer.writerow([
+            begin, end, r["doc_date"] or "",
+            r["custodian"] or "", r["author"] or "", r["recipients"] or "",
+            r["file_type"] or "", r["disposition"], "; ".join(r["basis"]),
+            r["description"], r["qc_status"],
+        ] + ([r["bates_begin"]] if produced else []))
+    return out.getvalue()
