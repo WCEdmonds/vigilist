@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import re
 import hashlib
 from datetime import timedelta
 from uuid import uuid4
@@ -51,7 +52,7 @@ def test_clean_set_no_conflicts():
                    "no_images": [], "received_document": [], "needs_pages": [],
                    "redactions_overridden": [], "attachment_names_redacted": [],
                    "auto_native": [], "inline_withheld": [], "inline_designation": [],
-                   "inline_omitted": [], "total": 0}
+                   "inline_omitted": [], "inline_outdated": [], "total": 0}
 
 
 def test_redactions_without_approval_conflict():
@@ -803,28 +804,38 @@ def _body(*images):
 
 def _legacy_set(body, privileged_logo=True, logo_tags=(), parent=None, email_tags=(),
                 logo_member=False, laid_out=True, email_override=None, omit=False,
-                family=EMAIL, siblings=(), more_privileged=(), logo_type="png"):
+                family=EMAIL, siblings=(), more_privileged=(), logo_type="png",
+                logo_name="logo.png", logo_substance=None, logo_override=None,
+                email_redactions=0, email_native=False, native_types=(), notes=0):
     p, a = uuid4(), uuid4()
     doc_rows = [(p, EMAIL, email_override, ["p1.png"], None, None)]
-    info = [(p, "email", None, "done", EMAIL, None)]
+    info = [(p, "email", "productions/1/natives/x.msg" if email_native else None, "done",
+             EMAIL, None)]
     if logo_member:
-        doc_rows.append((a, LOGO, None, ["l1.png"], None, None))
+        doc_rows.append((a, LOGO, logo_override, ["l1.png"], None, None))
         info.append((a, "png", LOGO_PATH, "done", EMAIL, None))
     legends = [(p, n, t) for n, t in email_tags] + [(a, n, t) for n, t in logo_tags]
     db = _inline_db(doc_rows=doc_rows, inline_rows=[], info=info,
                     privileged=([a] if privileged_logo else []) + list(more_privileged),
                     legends=legends,
+                    red_rows=[(p, email_redactions, None)] if email_redactions else (),
+                    substance=[(a, *logo_substance)] if logo_substance else (),
                     outside=([] if logo_member else [(a, LOGO, None)])
-                    + [(sid, ctl, None) for sid, _f, _s, _p, _t, ctl in siblings])
+                    + [(sid, ctl, None) for sid, _f, _s, _p, _t, ctl, _n in siblings])
     db.responders[:0] = [
         ("documents.imaged_from = ", FakeResult(rows=[(p, family, EMAIL)] if laid_out else [])),
         ("documents.file_hash_sha256 IS NOT NULL", FakeResult(rows=[
-            (p, family, _sha(b"email"), None, "email", EMAIL),
-            (a, family, _sha(SECRET_PNG), parent, logo_type, LOGO), *siblings])),
+            (p, family, _sha(b"email"), None, "email", EMAIL, "update.msg"),
+            (a, family, _sha(SECRET_PNG), parent, logo_type, LOGO, logo_name), *siblings])),
+        # The database's reading of the body (production_validation._CID_REFS).
+        ("regexp_matches", FakeResult(rows=[(p, "data:" in body.lower(), [
+            m.lower() for m in re.findall(r"""cid:([^"'\s>)]+)""", body, re.I)])])),
+        ("FROM annotations", FakeResult(rows=[(p, notes)] if notes else [])),
         ("documents.email_body_html", FakeResult(rows=[(p, body)])),
     ]
     ids = [p, a] if logo_member else [p]
-    return p, a, db, asyncio.run(pv.compute_conflicts(db, OmitPS(omit), ids))
+    return p, a, db, asyncio.run(pv.compute_conflicts(
+        db, OmitPS(omit, native_file_types=native_types), ids))
 
 
 def test_a_legacy_layout_drawing_a_privileged_image_conflicts():
@@ -879,8 +890,8 @@ def test_a_legacy_layout_in_a_zip_never_counts_the_zips_other_emails():
     p, a, db, out = _legacy_set(
         _body(OTHER_PNG), privileged_logo=False, parent=EMAIL, family=zip_family,
         more_privileged=[sib], siblings=[
-            (box, zip_family, _sha(b"zip"), None, "zip", zip_family),
-            (sib, zip_family, _sha(OTHER_PNG), None, "email", "ACME 000101")])
+            (box, zip_family, _sha(b"zip"), None, "zip", zip_family, "box.zip"),
+            (sib, zip_family, _sha(OTHER_PNG), None, "email", "ACME 000101", "sib.eml")])
     assert out["inline_withheld"] == [] and out["total"] == 0
     assert not any("documents.email_body_html" in q for q in db.executed)
 
@@ -891,6 +902,72 @@ def test_a_legacy_layout_never_leaves_anything_out():
                                  logo_tags=[(2, AEO)], email_tags=[(1, CONF)], omit=True)
     assert out["inline_omitted"] == []
     assert [c["attachment_document_id"] for c in out["inline_designation"]] == [str(a)]
+
+
+CID_LOGO = '<p>Regards</p><img src="cid:logo.png@01DA2B3C.4D5E6F70" width="40" height="20">'
+
+
+@pytest.mark.parametrize("case", ["cid", "cid-spelled-otherwise", "data-image", "data-unnamed-type"])
+def test_a_legacy_email_whose_body_may_draw_a_small_image_of_its_own_blocks_lock(case):
+    """Its pages record no replacement, so lock would leave none of its
+    images out: validation asks for it to be re-prepared (overridable)."""
+    body = {"cid": CID_LOGO,
+            "cid-spelled-otherwise": '<IMG SRC="CID:<Logo.PNG>">'}.get(case, _body(OTHER_PNG))
+    p, a, _db, out = _legacy_set(
+        body, privileged_logo=False, logo_member=True, omit=True, notes=2,
+        logo_name="attachment" if case == "data-unnamed-type" else "logo.png",
+        logo_type="unknown" if case == "data-unnamed-type" else "png")
+    [c] = out["inline_outdated"]
+    assert (c["document_id"], c["control_number"], c["annotations"]) == (str(p), EMAIL, 2)
+    assert "1 attachment " in c["detail"] and "re-prepare" in c["detail"]
+    assert out["inline_omitted"] == [] and out["total"] == 1
+    assert "inline_outdated" not in pv.INFORMATIONAL | pv.NON_OVERRIDABLE
+
+
+@pytest.mark.parametrize("case", [
+    "option-off", "not-a-member", "not-own", "unnamed", "not-laid-out",
+    "cid-names-another-file", "no-image-in-body", "data-but-a-named-document",
+    "cid-but-not-an-image-file",
+    "email-withheld", "email-redacted-in-part", "email-redacted-set-to-produce", "email-native",
+    "image-privileged-set-to-produce", "image-withheld", "image-has-text", "image-pages",
+    "stricter-legend", "image-native"])
+def test_a_legacy_email_is_not_asked_for_when_re_preparing_leaves_nothing_out(case):
+    body = {"cid-names-another-file": CID_LOGO.replace("logo.png", "banner.png"),
+            "cid-but-not-an-image-file": CID_LOGO.replace("logo.png", "logo"),
+            "no-image-in-body": "<p>Regards</p>",
+            "data-but-a-named-document": _body(OTHER_PNG)}.get(case, CID_LOGO)
+    p, a, db, out = _legacy_set(
+        body, privileged_logo=case == "image-privileged-set-to-produce",
+        logo_member=case != "not-a-member", omit=case != "option-off",
+        parent="ACME 000099" if case == "not-own" else None,
+        # file_type "image" alone would make it an image file: without a
+        # name the layout never reads it.
+        logo_type={"data-but-a-named-document": "pdf", "cid-but-not-an-image-file": "unknown",
+                   "unnamed": "image"}.get(case, "png"),
+        logo_name={"data-but-a-named-document": "brief.pdf", "unnamed": None,
+                   "cid-but-not-an-image-file": "logo"}.get(case, "logo.png"),
+        email_override={"email-withheld": "withhold", "email-redacted-in-part": "redact_in_part",
+                        "email-redacted-set-to-produce": "produce"}.get(case),
+        email_redactions=2 if case == "email-redacted-set-to-produce" else 0,
+        email_native=case == "email-native",
+        native_types={"email-native": ["email"], "image-native": ["png"]}.get(case, ()),
+        logo_override={"image-withheld": "withhold",
+                       "image-privileged-set-to-produce": "produce"}.get(case),
+        logo_substance={"image-has-text": (1, 12), "image-pages": (2, 0)}.get(case),
+        logo_tags=[(2, AEO)] if case == "stricter-legend" else (),
+        email_tags=[(1, CONF)] if case == "stricter-legend" else (),
+        laid_out=case != "not-laid-out")
+    assert out["inline_outdated"] == []
+
+
+def test_a_legacy_email_flagged_reads_no_body_and_one_query_per_batch():
+    """The cid: references are read in the database (a body can carry
+    megabytes of data: images), and only for the emails that may matter."""
+    p, a, db, out = _legacy_set(CID_LOGO, privileged_logo=False, logo_member=True, omit=True)
+    assert [c["document_id"] for c in out["inline_outdated"]] == [str(p)]
+    assert sum("regexp_matches" in q for q in db.executed) == 1
+    assert not any("documents.email_body_html" in q and "regexp_matches" not in q
+                   for q in db.executed)
 
 
 def test_data_image_hashes_reads_wrapped_base64_and_skips_junk():

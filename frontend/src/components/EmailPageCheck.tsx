@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  checkEmailPages, reprepareEmailPages,
+  REPREPARE_BATCH, checkEmailPages, reprepareEmailPages,
   type EmailPageCheckResult, type EmailPageCheckRow, type EmailPageImaging, type ReprepareResult,
 } from '../api/client';
 
@@ -21,9 +21,6 @@ interface Props {
 // Each request is also time-boxed server side (Firebase Hosting's proxy cuts
 // requests at 60 s), so a chunk can come back with fewer checked.
 const CHUNK = 50;
-// The re-prepare endpoint creates an imaging task per email before it
-// answers: keep each request well inside the proxy's 60 s.
-const REPREPARE_BATCH = 100;
 const SHOWN = 100;
 
 type Phase = 'idle' | 'running' | 'stopped' | 'error' | 'done';

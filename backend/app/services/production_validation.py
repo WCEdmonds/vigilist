@@ -13,10 +13,11 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
+    Annotation,
     Document,
     DocumentTag,
     ProductionSet,
@@ -25,7 +26,7 @@ from app.models import (
     Tag,
 )
 from app.services.designations import combine_designations
-from app.services.email_images import data_image_hashes
+from app.services.email_images import data_image_hashes, is_image_name
 from app.services.sql_arrays import ids_match, strings_match
 from app.services.families import is_attachment
 from app.services.imaging import STALE_IMAGING, imaging_kind, native_first
@@ -183,6 +184,61 @@ def _draws_in_produced_pages(p: InlineMember) -> bool:
         and _produced_as_images(p)
 
 
+def _could_be_left_out(a: InlineMember | None, p: InlineMember) -> bool:
+    """inline_omissions' rules for the attachment itself (whether a drawing
+    replaces it is known only once its email is laid out again)."""
+    return (a is not None and not a.inline_drawn and a.disposition == "produce"
+            and not a.sensitive and a.native != "chosen"
+            and (a.pages or 0) <= 1 and not a.has_text
+            and legend_covers(p.designation, a.own_designation))
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+# The cid: references of a body, read in the database: bodies can carry
+# megabytes of data: images, and validation is polled while pages prepare.
+_CID_REFS = literal_column(
+    "ARRAY(SELECT lower(m[1]) FROM regexp_matches(documents.email_body_html, "
+    "'cid:([^\"''\\s>)]+)', 'gi') AS m)")
+_OUTDATED_BATCH = 500
+
+
+async def _outdated(db, pending: dict, members: dict, out: dict) -> None:
+    """inline_outdated: of the emails in pending (email id -> candidate
+    attachments), those whose body may draw one: a cid: naming it, or a
+    data: image (its bytes aren't read here; re-preparing finds out)."""
+    ids = list(pending)
+    flagged: dict = {}
+    for i in range(0, len(ids), _OUTDATED_BATCH):
+        for did, has_data, refs in (await db.execute(
+            select(Document.id, Document.email_body_html.ilike("%data:%"), _CID_REFS)
+            .where(ids_match(Document.id, ids[i:i + _OUTDATED_BATCH]))
+        )).all():
+            names = set()
+            for ref in refs or []:
+                ref = ref.strip().strip("<>").strip()
+                names |= {ref, ref.split("@", 1)[0]}
+            shown = [aid for aid, name, by_cid, by_data in pending.get(did, [])
+                     if (by_cid and name in names) or (by_data and has_data)]
+            if shown:
+                flagged[did] = len(shown)
+    notes = dict((await db.execute(
+        select(Annotation.document_id, func.count(Annotation.id))
+        .where(ids_match(Annotation.document_id, list(flagged)))
+        .group_by(Annotation.document_id)
+    )).all()) if flagged else {}
+    for did, n in flagged.items():
+        out["inline_outdated"].append({
+            "document_id": str(did), "control_number": members[str(did)].control_number,
+            "annotations": notes.get(did, 0),
+            "detail": "laid out before inline images were drawn: re-prepare it so lock can "
+                      "leave out the small images it shows (up to "
+                      f"{_count(n, 'attachment')} of its own); until then they go out as "
+                      "pages of their own"})
+
+
 def inline_omissions(members: dict, omit: bool) -> list[dict]:
     """The members lock leaves out of a set that omits inline attachments.
     Shared by validation (its inline_omitted preview) and lock (which takes
@@ -327,6 +383,7 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
                  "received_document": [], "needs_pages": [], "redactions_overridden": [],
                  "attachment_names_redacted": [], "auto_native": [],
                  "inline_withheld": [], "inline_designation": [], "inline_omitted": [],
+                 "inline_outdated": [],
                  "total": 0}
     if not doc_ids:
         return out
@@ -353,6 +410,15 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     # there (checked below, reading the body only of an email where one
     # would matter).
     legacy_images: dict = {}   # email id -> [(str attachment id, sha256)]
+    # In a set that leaves small inline images out: each such email's own
+    # attachments in the set that a layout could draw. Its pages record no
+    # replacement, so lock leaves none out until it is re-prepared
+    # (inline_outdated). email id -> [(str id, lower-cased name, by_cid, by_data)]:
+    # a cid: draws an image file named by it (ImagePlan._by_cid); a data:
+    # image draws any own attachment with its bytes (_by_hash), which ingest
+    # may have called "attachment" with no type.
+    omit = bool(getattr(ps, "omit_inline_attachments", False))
+    legacy_own_images: dict = {}
     legacy = {did: (family, control) for did, family, control in (await db.execute(
         select(Document.id, Document.family_id, Document.bates_begin)
         .where(ids_match(Document.id, doc_ids), Document.imaged_from == "email",
@@ -364,23 +430,35 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
         # holds share its family with no Parent, and are never an image. (One
         # naming its email may be: ingest calls any part named *.eml an email.)
         by_owner: dict = {}
-        for aid, family, sha, parent, file_type, control in (await db.execute(
+        for aid, family, sha, parent, file_type, control, name in (await db.execute(
             select(Document.id, Document.family_id, Document.file_hash_sha256,
                    Document.metadata_["Parent"].astext, Document.file_type,
-                   Document.bates_begin)
+                   Document.bates_begin, Document.file_name)
             .where(Document.production_id == ps.production_id,
                    strings_match(Document.family_id, {f for f, _c in legacy.values()}),
                    Document.file_hash_sha256.is_not(None))
         )).all():
             if control == family or (parent is None and file_type == "email"):
                 continue
-            by_owner.setdefault((family, parent), []).append((aid, sha))
+            by_owner.setdefault((family, parent), []).append((aid, sha, name, file_type))
         for did, (family, control) in legacy.items():
-            own = [(str(aid), sha)
-                   for aid, sha in by_owner.get((family, control), []) + by_owner.get((family, None), [])
+            own = [(str(aid), sha, name, file_type)
+                   for aid, sha, name, file_type in by_owner.get((family, control), [])
+                   + by_owner.get((family, None), [])
                    if aid != did]
             if own:
-                legacy_images[did] = own
+                legacy_images[did] = [(aid, sha) for aid, sha, _n, _t in own]
+            # Layout reads only named attachments (email_family_by_doc).
+            drawable = []
+            for aid, _sha, name, file_type in own:
+                if not name or aid not in member_keys:
+                    continue
+                by_cid = is_image_name(name, file_type)
+                by_data = by_cid or not os.path.splitext(name)[1] or file_type in (None, "unknown")
+                if by_data:
+                    drawable.append((aid, name.strip().lower(), by_cid, by_data))
+            if omit and drawable:
+                legacy_own_images[did] = drawable
 
     outside: list = []   # drawn attachments that aren't members
     for key in sorted(({aid for _f, drawn, _r in inline.values() for aid in drawn}
@@ -428,7 +506,8 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     # Attachments a drawing replaces: whether they have more than one page or
     # text of their own (then they are never left out).
     replaced_ids: list = []
-    for key in sorted({aid for _f, _d, replaced in inline.values() for aid in replaced}
+    for key in sorted(({aid for _f, _d, replaced in inline.values() for aid in replaced}
+                       | {aid for own in legacy_own_images.values() for aid, *_r in own})
                       & member_keys):
         try:
             replaced_ids.append(UUID(key))
@@ -594,6 +673,26 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
             if drawn:
                 members[str(did)] = replace(members[str(did)], imaged_from="email",
                                             inline_drawn=drawn, inline_replaced=())
+
+    # Emails laid out before inline images were recorded, in a set that
+    # leaves them out: until re-prepared, every small image of theirs goes
+    # out as pages of its own. Only where re-preparing could change that: the
+    # email produced plain as images (lock's rule for leaving anything out)
+    # and able to be laid out again (no redactions: its pages are frozen),
+    # with an attachment lock could then leave out that its body may draw.
+    pending: dict = {}
+    for did, own in legacy_own_images.items():
+        p = members.get(str(did))
+        if p is None or not (p.has_images and _produced_as_images(p)) \
+                or p.disposition != "produce" or reds.get(did, (0, None))[0]:
+            continue
+        could = [c for c in own if _could_be_left_out(members.get(c[0]), p)]
+        if could:
+            pending[did] = could
+    if pending:
+        await _outdated(db, pending, members, out)
+
+    out["inline_outdated"].sort(key=lambda e: e["control_number"] or "")
 
     # What lock will leave out is listed once, as itself: never as needing
     # pages or as any other conflict, so a logo can't block or clutter lock.

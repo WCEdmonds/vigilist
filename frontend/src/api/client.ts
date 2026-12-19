@@ -980,6 +980,8 @@ export interface ValidationConflict {
   attachment_control_number?: string | null;
   /** inline_omitted only: the email the attachment's image is drawn inside. */
   parent_control_number?: string | null;
+  /** inline_outdated only: reviewer notes pinned to the email's pages. */
+  annotations?: number;
 }
 
 export interface ValidationReport {
@@ -1001,6 +1003,10 @@ export interface ValidationReport {
   /** Not conflicts: attachments whose images are drawn inside their email,
    *  left out at lock (the set's omit_inline_attachments option). */
   inline_omitted?: ValidationConflict[];
+  /** Emails laid out before inline images were drawn, in a set that leaves
+   *  small ones out: until re-prepared, their small images go out as pages
+   *  of their own. */
+  inline_outdated?: ValidationConflict[];
   total: number;
 }
 
@@ -1114,6 +1120,11 @@ export const checkEmailPages = (setId: number, offset: number, limit: number, si
   request<EmailPageCheckResult>(
     `/api/production-sets/${setId}/check-email-pages?offset=${offset}&limit=${limit}`,
     { method: 'POST', signal });
+
+/** Ids per re-prepare request: the endpoint creates an imaging task per
+ *  email before it answers, so keep each request well inside the hosting
+ *  proxy's 60 s. */
+export const REPREPARE_BATCH = 100;
 
 export const reprepareEmailPages = (setId: number, documentIds: string[]) =>
   request<ReprepareResult>(`/api/production-sets/${setId}/reprepare-pages`, json({ document_ids: documentIds }));
