@@ -51,8 +51,9 @@ MAX_DOC_CHARS = 120_000
 TRUNCATED_CONFIDENCE_CAP = 50
 MAX_HEADER_CHARS = 4_000
 # One batch holds at most this many requests / roughly this many bytes (the API
-# allows 100k requests and 256 MB).
-BATCH_MAX_REQUESTS = 1_000
+# allows 100k requests and 256 MB). Small batches end, and so show results,
+# sooner: each is applied as soon as it ends.
+BATCH_MAX_REQUESTS = 300
 BATCH_MAX_BYTES = 100 * 1024 * 1024
 
 # Message Batches list price for REVIEW_MODEL (half the standard $4 / $20 per
