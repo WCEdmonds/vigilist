@@ -202,3 +202,59 @@ def test_dotted_and_percent_encoded_runs_wrap():
     body = ("a.very.long.dotted.identifier.with.many.parts.that.keeps.going.and.going.and.going.on.and.on.amen "
             + "q=" + "%20".join(["word"] * 40))
     ep.render_email_pages(_email(text_content=body), [])
+
+
+# ── Invisible text: in the text layer, not on the page ────────────────────────
+# A produced TIFF page looked blank: a newsletter-style email sets white text
+# inline and its dark background in a <style> block, which the sanitizer
+# drops. Every word was in the PDF's text layer, so the completeness check
+# passed; none was legible on the page.
+
+_HIDDEN_HTML = ('<style>.hero{background:#0b2a4a}</style>'
+                '<div class="hero"><p style="color:#ffffff">Prepare for today\'s meetings.</p></div>')
+
+
+def _layout_used(monkeypatch, doc):
+    used = []
+    orig = ep.email_html
+
+    def spy(d, names, plain=False):
+        used.append(plain)
+        return orig(d, names, plain=plain)
+
+    monkeypatch.setattr(ep, "email_html", spy)
+    pages = ep.render_email_pages(doc, [])
+    return ("plain" if used[-1] else "html"), pages
+
+
+def test_white_text_on_a_dropped_background_falls_back_to_plain_and_is_visible(monkeypatch):
+    html_pdf, _, _ = ep._layout(ep.email_html(_email(email_body_html=_HIDDEN_HTML), [], plain=False))
+    assert ep._invisible_words(html_pdf) >= 4   # "Prepare for today's meetings" — the bug
+
+    layout, pages = _layout_used(monkeypatch, _email(email_body_html=_HIDDEN_HTML))
+    assert layout == "plain"
+    assert ep._invisible_words(pages.pdf) == 0
+    assert "Prepare for today's meetings." in "".join(
+        p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
+
+
+def test_dark_text_on_a_dark_background_is_also_caught(monkeypatch):
+    """MuPDF ignores <font color>, leaving black text on a navy table."""
+    html = '<table bgcolor="#123456"><tr><td><font color="white">Agenda for review</font></td></tr></table>'
+    layout, pages = _layout_used(monkeypatch, _email(email_body_html=html))
+    assert layout == "plain"
+    assert ep._invisible_words(pages.pdf) == 0
+
+
+def test_legible_html_keeps_its_html_layout(monkeypatch):
+    for html in ('<p>Plain <b>bold</b> text.</p>',
+                 '<div style="background-color:#0b2a4a;color:#fff">White on navy, inline.</div>',
+                 '<p style="color:#999999">Mid-grey text is still legible.</p>'):
+        layout, pages = _layout_used(monkeypatch, _email(email_body_html=html))
+        assert layout == "html", html
+        assert ep._invisible_words(pages.pdf) == 0
+
+
+def test_small_black_text_is_not_mistaken_for_invisible():
+    pdf, _, _ = ep._layout(ep.email_html(_email(text_content="tiny words " * 400), [], plain=True))
+    assert ep._invisible_words(pdf) == 0
