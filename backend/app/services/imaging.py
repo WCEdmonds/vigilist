@@ -66,15 +66,24 @@ def imaging_kind(doc) -> Kind | None:
 def on_white(frame):
     """RGB, with any transparency laid on white. A plain RGB conversion keeps
     whatever colour sits under the transparent pixels, often black, so a
-    transparent logo with dark lettering came out as a black block."""
+    transparent logo with dark lettering came out as a black block.
+
+    Falls back to the plain conversion where the transparency cannot be
+    trusted: an alpha channel that is nowhere opaque (BMPs that declare one
+    and leave it at zero) or a palette Pillow cannot apply."""
     from PIL import Image
 
     if frame.mode in ("RGBA", "LA", "PA") or (
             frame.mode in ("P", "L", "RGB") and "transparency" in frame.info):
-        rgba = frame.convert("RGBA")
-        page = Image.new("RGB", rgba.size, "white")
-        page.paste(rgba, mask=rgba.getchannel("A"))
-        return page
+        try:
+            rgba = frame.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            if alpha.getextrema()[1] > 0:
+                page = Image.new("RGB", rgba.size, "white")
+                page.paste(rgba, mask=alpha)
+                return page
+        except Exception:
+            pass
     return frame.convert("RGB")
 
 

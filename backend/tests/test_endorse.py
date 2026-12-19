@@ -114,12 +114,10 @@ def test_tiny_image_is_never_enlarged():
         RED: 16 * 16, (255, 255, 255): PAGE_W * PAGE_H - 16 * 16}
 
 
-def test_long_thin_image_is_shrunk_to_fit_above_the_stamp_band():
-    page = place_on_page(Image.new("RGB", (3000, 200), RED))
-    assert page.size == (PAGE_H, PAGE_W)
-    row = page.crop((0, PAGE_MARGIN + 10, PAGE_H, PAGE_MARGIN + 11)).tobytes()
-    width = sum(1 for i in range(0, len(row), 3) if row[i] > 150 and row[i + 1] < 60)
-    assert PAGE_H - 2 * PAGE_MARGIN - 4 <= width <= PAGE_H - 2 * PAGE_MARGIN
+def test_image_fitting_only_sideways_goes_on_a_landscape_page():
+    assert place_on_page(Image.new("RGB", (1500, 1050), RED)).size == (PAGE_H, PAGE_W)
+    assert place_on_page(Image.new("RGB", (1126, 200), RED)).size == (PAGE_H, PAGE_W)
+    assert place_on_page(Image.new("RGB", (1125, 1425), RED)).size == (PAGE_W, PAGE_H)
 
 
 @pytest.mark.parametrize("size", [
@@ -130,8 +128,11 @@ def test_long_thin_image_is_shrunk_to_fit_above_the_stamp_band():
     (1920, 1080),   # a full screenshot
     (4032, 3024),   # a phone photo
     (1000, 5000),   # a long receipt: shrinking it would make it unreadable
+    (576, 4000),    # a narrow thermal receipt
+    (750, 2400),    # a scrolling phone screenshot
+    (3840, 700),    # a wide, short capture
 ])
-def test_page_sized_images_are_left_as_they_are(size):
+def test_images_that_do_not_fit_a_page_are_never_resized(size):
     img = Image.new("RGB", size, GRAY)
     assert place_on_page(img) is img
 

@@ -16,7 +16,6 @@ SLIP_W, SLIP_H = 1240, 1754  # A4 @ ~150 DPI, matches documents.py index pages
 PAGE_W, PAGE_H = 1275, 1650
 PAGE_MARGIN = 75       # half an inch
 STAMP_BAND = 150       # an inch kept clear at the foot for the Bates and designation
-PAGE_LIKE = 0.75       # this close to a page in both dimensions: it is a page
 _DEJAVU_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 
@@ -53,30 +52,23 @@ def _stamp_text(draw: ImageDraw.ImageDraw, img_w: int, img_h: int,
 
 
 def place_on_page(img: Image.Image) -> Image.Image:
-    """An image smaller than a page (a signature logo, an icon, a pasted
-    screenshot) set on a white Letter page, upright unless it is too wide for
-    one: never enlarged, shrunk only to fit, centred at the top and clear of
-    the stamp band, so the stamps never cover it and the PDF page is a normal
-    size. Stamped at its own size, a 120 x 40 logo became a page under an inch
-    wide with the Bates and designation drawn across it.
+    """An image that fits on a page at its own size (a signature logo, an
+    icon, a pasted screenshot) set on a white Letter page, upright unless it
+    only fits sideways: at the top, never resized, clear of the stamp band, so
+    the stamps never cover it and the PDF page is a normal size. Stamped at
+    its own size, a 120 x 40 logo became a page under an inch wide with the
+    Bates and designation drawn across it.
 
-    A page-sized image (a scan, a rendered page, a photo) is returned as it
-    is, so its resolution and its stamps are unchanged."""
+    Anything larger (a scan, a rendered page, a photo, a long receipt) is
+    returned as it is: shrinking it to fit would cost legibility."""
     w, h = img.size
-    pw, ph = (PAGE_H, PAGE_W) if w > h else (PAGE_W, PAGE_H)
-    if w >= pw * PAGE_LIKE and h >= ph * PAGE_LIKE:
-        return img
-    if w <= PAGE_W - 2 * PAGE_MARGIN:
-        pw, ph = PAGE_W, PAGE_H
-    room_w, room_h = pw - 2 * PAGE_MARGIN, ph - PAGE_MARGIN - STAMP_BAND
-    scale = min(1.0, room_w / w, room_h / h)
-    if scale < 1.0:
-        img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))),
-                         Image.LANCZOS)
-    page = Image.new("RGB", (pw, ph), "white")
-    page.paste(img.convert("RGB") if img.mode != "RGB" else img,
-               ((pw - img.width) // 2, PAGE_MARGIN))
-    return page
+    for pw, ph in ((PAGE_W, PAGE_H), (PAGE_H, PAGE_W)):
+        if w <= pw - 2 * PAGE_MARGIN and h <= ph - PAGE_MARGIN - STAMP_BAND:
+            page = Image.new("RGB", (pw, ph), "white")
+            page.paste(img.convert("RGB") if img.mode != "RGB" else img,
+                       ((pw - w) // 2, PAGE_MARGIN))
+            return page
+    return img
 
 
 def stamp_page(img: Image.Image, bates_text: str,

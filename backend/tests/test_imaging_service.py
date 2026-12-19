@@ -154,14 +154,42 @@ def test_transparent_image_is_laid_on_white(sink, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["P", "LA", "L", "RGB"])
 def test_on_white_handles_each_mode(mode):
-    src = Image.new("RGBA", (4, 4), (0, 0, 0, 0)).convert(mode) if mode != "P" else None
+    rgba = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    rgba.putpixel((1, 1), (0, 0, 0, 255))
     if mode == "P":
         src = Image.new("P", (4, 4), 0)
+        src.putpalette([0, 0, 0, 10, 10, 10])
+        src.putpixel((1, 1), 1)
         src.info["transparency"] = 0
+    else:
+        src = rgba.convert(mode)
     out = im.on_white(src)
     assert out.mode == "RGB" and out.size == (4, 4)
     if mode in ("P", "LA"):
         assert out.getpixel((0, 0)) == (255, 255, 255)
+        assert max(out.getpixel((1, 1))) < 20
+
+
+def test_on_white_ignores_an_alpha_channel_that_is_nowhere_opaque():
+    """Some BMPs declare an alpha channel and leave it at zero: laid on white,
+    the page would come out blank."""
+    src = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    assert im.on_white(src).getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_on_white_falls_back_when_the_palette_transparency_is_unusable(monkeypatch):
+    src = Image.new("P", (4, 4), 0)
+    src.info["transparency"] = 0
+    real = Image.Image.convert
+
+    def convert(self, mode=None, *a, **kw):
+        if mode == "RGBA":
+            raise ValueError("palette index out of range")
+        return real(self, mode, *a, **kw)
+
+    monkeypatch.setattr(Image.Image, "convert", convert)
+    out = im.on_white(src)
+    assert out.mode == "RGB" and out.size == (4, 4)
 
 
 def _session(doc, redactions=0):
