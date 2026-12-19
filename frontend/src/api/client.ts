@@ -3,7 +3,7 @@ import type {
   AIReviewResult, Annotation, BatchDocument, BatesCandidates, CaseRole, ChipEntity, ClassifyEstimate, ClusterDocument, ClusterInfo, ConversationDetail, ConversationSummary, DashboardStats, DocEntity, DocumentDetail, DocumentTagEntry, EmailView, DuplicateEntry, EntityConnections, EntityListPage, EntityMentionsPage, EntityProfile, EntityRenameResult,
   DatePrecision, EventEditResult, FamilyThread, GraphData,
   AiEstimate, AwaitingIngest, IngestJob, MergeSuggestion, NoteEntry, PaginatedAuditLogs, PaginatedDocuments, PaginatedReviewResults, PendingInviteEntry,
-  PipelineInfo, PipelineStatus, ProductionAccessEntry, ProductionInfo, QCContext, QCStats, ReviewBatch, ReviewProject, ReviewQueue, SavedSearch,
+  PipelineInfo, PipelineStatus, ProductionAccessEntry, ProductionInfo, QCContext, QCStats, ReviewBatch, ReviewCategory, ReviewProject, ReviewProjectEstimate, ReviewProjectStatus, ReviewQueue, ReviewScopeInput, SavedSearch,
   SearchResponse, SearchResult, Tag, TimelinePage, TimelineReviewStatus,
   SearchExtras, BulkTagByQueryBody, BulkTagDryRun, BulkTagApplied,
   PrivilegeDisposition, PrivilegeLogRow, FolderInfo, FolderAddResult, BulkTagQuery,
@@ -286,6 +286,7 @@ export async function searchDocuments(
   extras?: SearchExtras,
   folderId?: number,
   entityId?: string,
+  tagId?: number,
 ): Promise<SearchResponse> {
   const params = new URLSearchParams({ q, page: String(page), per_page: String(perPage), sort });
   if (productionId) params.set('production_id', String(productionId));
@@ -305,6 +306,7 @@ export async function searchDocuments(
   if (extras?.dateFrom || extras?.dateTo) params.set('tz', browserTimeZone());
   if (folderId) params.set('folder_id', String(folderId));
   if (entityId) params.set('entity_id', entityId);
+  if (tagId) params.set('tag_id', String(tagId));
   return request<SearchResponse>(`/api/search?${params}`);
 }
 
@@ -325,6 +327,11 @@ export const createTag = (productionId: number, data: { name: string; category: 
 // family: code the parent email and its attachments together.
 export const applyTags = (docId: string, tagIds: number[], family = false) =>
   request<DocumentTagEntry[]>(`/api/documents/${docId}/tags`, json({ tag_ids: tagIds, family }));
+
+/** Current tags of the rows on screen, keyed by document id (documents the
+ *  caller cannot open are left out). */
+export const getTagsForDocuments = (docIds: string[]) =>
+  request<{ tags: Record<string, Tag[]> }>('/api/documents/tags-lookup', json({ document_ids: docIds }));
 
 export const removeTag = (docId: string, tagId: number, family = false) =>
   request(`/api/documents/${docId}/tags/${tagId}${family ? '?family=true' : ''}`, { method: 'DELETE' });
@@ -520,6 +527,7 @@ export async function exportSearchCsv(
     extras?: SearchExtras;
     folderId?: number;
     entityId?: string;
+    tagId?: number;
   },
 ) {
   // Same filters as the on-screen search, so the file matches what the
@@ -542,6 +550,7 @@ export async function exportSearchCsv(
   if (extras?.dateTo) params.set('date_to', extras.dateTo);
   if (filters?.folderId) params.set('folder_id', String(filters.folderId));
   if (filters?.entityId) params.set('entity_id', filters.entityId);
+  if (filters?.tagId) params.set('tag_id', String(filters.tagId));
   // Always send the timezone: the report's Date Sent column uses it too.
   params.set('tz', browserTimeZone());
   await downloadCsv(`/api/export/search/csv?${params}`, 'metadata_report.csv');
@@ -826,7 +835,8 @@ export function deleteAnnotation(annId: number): Promise<void> {
 export const listReviewProjects = (productionId: number) =>
   request<ReviewProject[]>(`/api/review/projects/${productionId}`);
 
-export const createReviewProject = (productionId: number, data: { name: string; prompt_text: string; sample_size?: number; categories?: { name: string; color: string; description: string }[] }) =>
+// scope: omit for the whole matter; otherwise saved_search_id OR query.
+export const createReviewProject = (productionId: number, data: { name: string; prompt_text: string; sample_size?: number; categories?: ReviewCategory[]; scope?: ReviewScopeInput }) =>
   request<ReviewProject>(`/api/review/projects/${productionId}`, json(data));
 
 
@@ -848,10 +858,15 @@ export const runFull = (productionId: number, projectId: number) =>
 export const pauseRun = (productionId: number, projectId: number) =>
   request(`/api/review/projects/${productionId}/${projectId}/pause`, { method: 'POST' });
 
+// Each poll also applies any finished AI batch on the server.
 export const getProjectStatus = (productionId: number, projectId: number) =>
-  request<{ status: string; total_documents: number; processed_documents: number; total_cost_tokens: number }>(
-    `/api/review/projects/${productionId}/${projectId}/status`
-  );
+  request<ReviewProjectStatus>(`/api/review/projects/${productionId}/${projectId}/status`);
+
+export const getReviewProjectEstimate = (productionId: number, projectId: number) =>
+  request<ReviewProjectEstimate>(`/api/review/projects/${productionId}/${projectId}/estimate`);
+
+export const exportReviewResultsCsv = (productionId: number, projectId: number, filename = 'review_results.csv') =>
+  downloadCsv(`/api/review/projects/${productionId}/${projectId}/results.csv`, filename);
 
 export const listReviewResults = (
   productionId: number, projectId: number,
@@ -877,11 +892,12 @@ export const getClassifyEstimate = (productionId: number): Promise<ClassifyEstim
 export const startAutoClassification = (productionId: number) =>
   request(`/api/review/auto-classify/${productionId}`, { method: 'POST' });
 
-export const bulkAcceptResults = (productionId: number, projectId: number, minConfidence: number): Promise<{ accepted: number }> =>
+// decision: only results whose AI decision is this category (omit for all).
+export const bulkAcceptResults = (productionId: number, projectId: number, minConfidence: number, decision?: string): Promise<{ accepted: number }> =>
   request(`/api/review/projects/${productionId}/${projectId}/bulk-accept`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ min_confidence: minConfidence }),
+    body: JSON.stringify(decision ? { min_confidence: minConfidence, decision } : { min_confidence: minConfidence }),
   });
 
 // ── Intelligence ──

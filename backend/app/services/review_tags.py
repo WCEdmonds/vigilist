@@ -7,11 +7,12 @@ custom review categories get-or-create a 'custom' tag in the review project's
 matter, so it is never seen or used in another matter. Nothing here commits.
 """
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.models import DocumentTag, Tag, User
 from app.models_review import AIReviewResult, ReviewProject
 from app.services.audit import log_action
+from app.services.bulk_tagging import EXCLUSIVE_CATEGORIES
 from app.services.tag_scope import tags_visible_in
 
 CATEGORY_TAG_MAP: dict[str, tuple[str, str]] = {
@@ -74,6 +75,85 @@ async def resolve_tag_for_category(
     return tag
 
 
+async def mapped_tags(db, category_name: str, project: ReviewProject,
+                      tag_cache: dict | None = None) -> list[Tag]:
+    """The tags a project maps a category to (its category's `tag_ids`), in
+    the order given, limited to tags usable in the project's matter. Empty when
+    the category maps none (the single seeded/custom tag applies instead)."""
+    key = ("mapped", category_name)
+    if tag_cache is not None and key in tag_cache:
+        return tag_cache[key]
+    cat = next((c for c in (project.categories or []) if c.get("name") == category_name), None)
+    ids = [int(t) for t in ((cat or {}).get("tag_ids") or [])]
+    tags: list[Tag] = []
+    if ids:
+        found = {t.id: t for t in (await db.execute(
+            select(Tag).where(Tag.id.in_(ids), tags_visible_in([project.production_id]))
+        )).scalars()}
+        tags = [found[i] for i in ids if i in found]
+    if tag_cache is not None:
+        tag_cache[key] = tags
+    return tags
+
+
+async def _switch_out(db, doc_id, keep: list[Tag], existing_pairs: set | None,
+                      tag_cache: dict | None) -> list[int]:
+    """Remove the document's other tags in each exclusive category (e.g.
+    responsiveness) that a kept tag belongs to, as tagging with "switch"
+    does. Returns the removed tag ids."""
+    cats = {t.category for t in keep if t.category in EXCLUSIVE_CATEGORIES}
+    if not cats:
+        return []
+    keep_ids = {t.id for t in keep}
+    if existing_pairs is not None and tag_cache is not None:
+        if "_tag_categories" not in tag_cache:
+            tag_cache["_tag_categories"] = dict((await db.execute(
+                select(Tag.id, Tag.category).where(Tag.category.in_(EXCLUSIVE_CATEGORIES))
+            )).all())
+        cat_of = tag_cache["_tag_categories"]
+        drop = [tid for (d, tid) in existing_pairs
+                if d == doc_id and tid not in keep_ids and cat_of.get(tid) in cats]
+    else:
+        drop = list((await db.execute(
+            select(DocumentTag.tag_id).join(Tag, Tag.id == DocumentTag.tag_id).where(
+                DocumentTag.document_id == doc_id, Tag.category.in_(cats),
+                Tag.id.notin_(keep_ids))
+        )).scalars())
+    if drop:
+        await db.execute(delete(DocumentTag).where(
+            DocumentTag.document_id == doc_id, DocumentTag.tag_id.in_(drop)))
+        if existing_pairs is not None:
+            for tid in drop:
+                existing_pairs.discard((doc_id, tid))
+    return drop
+
+
+async def _apply_mapped(db, user, result, decision, project, final_category, tags,
+                        tag_cache, existing_pairs) -> int:
+    for tag in tags:
+        pair = (result.document_id, tag.id)
+        if existing_pairs is not None:
+            present = pair in existing_pairs
+        else:
+            present = (await db.execute(select(DocumentTag.tag_id).where(
+                DocumentTag.document_id == result.document_id, DocumentTag.tag_id == tag.id
+            ))).first() is not None
+        if not present:
+            db.add(DocumentTag(document_id=result.document_id, tag_id=tag.id, applied_by=user.id))
+            if existing_pairs is not None:
+                existing_pairs.add(pair)
+    removed = await _switch_out(db, result.document_id, tags, existing_pairs, tag_cache)
+    action = "ai_suggestion_accepted" if decision == "agree" else "ai_suggestion_overridden"
+    await log_action(
+        db, user, action, "document", resource_id=str(result.document_id),
+        production_id=project.production_id,
+        details={"project_id": project.id, "result_id": result.id, "tag_id": tags[0].id,
+                 "tag_ids": [t.id for t in tags], "removed_tag_ids": removed,
+                 "category": final_category},
+    )
+    return tags[0].id
+
+
 async def apply_decision_tag(
     db, user: User, result: AIReviewResult, decision: str, project: ReviewProject,
     *, tag_cache: dict | None = None, existing_pairs: set | None = None
@@ -88,6 +168,13 @@ async def apply_decision_tag(
     final_category = decision_to_category(decision) or result.ai_decision
     if not final_category:
         return None
+
+    # A category mapped to tags (scoped review projects) applies all of them,
+    # switching out the document's other tags in an exclusive category.
+    mapped = await mapped_tags(db, final_category, project, tag_cache)
+    if mapped:
+        return await _apply_mapped(db, user, result, decision, project, final_category,
+                                   mapped, tag_cache, existing_pairs)
 
     # Use cached tag if available, otherwise resolve normally
     if tag_cache is not None and final_category in tag_cache:

@@ -23,7 +23,7 @@ from app.services.ai_chat import stream_chat_events
 from app.services.ai_tools import TOOLS, run_tool, tool_use_summary
 from app.services.audit import log_action
 from app.services.chat_history import finish_turn, start_turn
-from app.services.search import search_documents
+from app.services.search import search_documents, tags_by_document
 from app.services.semantic_search import top_chunks_for_query
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
@@ -127,6 +127,8 @@ async def find_similar(
 
     # Filter out the source document
     results = [r for r in results if str(r["id"]) != str(doc_id)]
+    tags = await tags_by_document(db, [r["id"] for r in results])
+    results = [{**r, "tags": tags.get(r["id"], [])} for r in results]
 
     await log_action(
         db, user, "similar_docs_requested", "document", str(doc_id),

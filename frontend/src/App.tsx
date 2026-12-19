@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { browserTimeZone, bulkTag, createTag, deleteFolder, designateSources, exportDocsCsv, exportSearchCsv, fetchBulkZip, getEntitiesSummary, getMyBatches, getSourceParties, getTags, listDocuments, listFolders, listProductions, removeFromFolder, searchDocuments } from './api/client';
+import { browserTimeZone, bulkTag, createTag, deleteFolder, designateSources, exportDocsCsv, exportSearchCsv, fetchBulkZip, getEntitiesSummary, getMyBatches, getSourceParties, getTags, getTagsForDocuments, listDocuments, listFolders, listProductions, removeFromFolder, searchDocuments } from './api/client';
 import { entityDisplayName } from './utils/entityDisplay';
 import DocumentViewer from './components/DocumentViewer';
 import AuthImage from './components/AuthImage';
@@ -105,6 +105,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   // (mid-deploy) would otherwise silently act on the whole matter.
   const [listEntityEcho, setListEntityEcho] = useState<string | null>(null);
   const [searchEntityEcho, setSearchEntityEcho] = useState<string | null>(null);
+  const [searchTagEcho, setSearchTagEcho] = useState<number | null>(null);
   // "Similar documents" results are AI-ranked, not entity-filtered.
   const [similarMode, setSimilarMode] = useState(false);
   const [showFolderDialog, setShowFolderDialog] = useState(false);
@@ -245,6 +246,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   const showSimilarResults = (label: string, results: SearchResult[]) => {
     setSimilarMode(true);
     setSearchEntityEcho(null);
+    setSearchTagEcho(null);
     setSelectedIds(new Set());
     setAllMatchingScope(null);
     setLastExtras(undefined);
@@ -291,11 +293,12 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
         query, 1, perPage, searchSort, production.id,
         metadata, mode, filterFileType || undefined,
         filterSourceParty || undefined, sourceTypeParam, extras, filterFolderId ?? undefined,
-        filterEntity?.id,
+        filterEntity?.id, filterTagId ?? undefined,
       );
       setSearchResults(res.results);
       setSearchTotal(res.total);
       setSearchEntityEcho(res.entity_id ?? null);
+      setSearchTagEcho(res.tag_id ?? null);
     } catch (e) {
       showToast(`Search failed: ${e instanceof Error ? e.message : 'unknown error'}`, 'error');
     } finally {
@@ -307,7 +310,33 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   useEffect(() => {
     if (hasSearched) handleSearch(searchQuery, lastMetadata, lastSearchMode, lastExtras);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterFileType, filterSourceParty, workMode, searchSort, filterFolderId, filterEntity?.id]);
+  }, [filterFileType, filterSourceParty, workMode, searchSort, filterFolderId, filterEntity?.id, filterTagId]);
+
+  // Back from the viewer: tagging there (a whole family by default) may have
+  // changed any row on screen, so refresh the chips of the visible page.
+  const lastViewDocId = useRef(viewDocId);
+  useEffect(() => {
+    const wasViewing = lastViewDocId.current !== null;
+    lastViewDocId.current = viewDocId;
+    if (!wasViewing || viewDocId !== null) return;
+    // Filtered by tag, a retag can take rows out of (or into) the set: re-run
+    // the search so the rows and the count match what select-all would act on.
+    if (hasSearched && !similarMode && filterTagId !== null) {
+      handleSearch(searchQuery, lastMetadata, lastSearchMode, lastExtras);
+      return;
+    }
+    const ids = hasSearched ? searchResults.map(r => r.id) : documents.map(d => d.id);
+    if (ids.length === 0) return;
+    getTagsForDocuments(ids)
+      .then(({ tags }) => {
+        const fresh = <T extends { id: string; tags: Tag[] }>(rows: T[]) =>
+          rows.map(r => (r.id in tags ? { ...r, tags: tags[r.id] } : r));
+        if (hasSearched) setSearchResults(fresh);
+        else setDocuments(fresh);
+      })
+      .catch(e => console.warn('Refreshing tags failed:', e));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewDocId]);
 
   // Ambient entity chips: batch-fetch summaries for whichever page of rows
   // is currently on screen (doc list or search results), one call per newly
@@ -600,7 +629,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   // "select all matching" is offered only then.
   const searchUsedFulltext = lastSearchMode === 'fulltext' || !!lastMetadata || hasExtras(lastExtras)
     || !!filterFileType || !!filterSourceParty || !!sourceTypeParam || filterFolderId !== null
-    || (filterEntity !== null && !similarMode);
+    || (filterTagId !== null && !similarMode) || (filterEntity !== null && !similarMode);
   const pageAllSelected = hasSearched && searchResults.length > 0
     && searchResults.every(r => selectedIds.has(r.id));
   // The browse list narrowed by any filter or the Incoming/Outgoing mode.
@@ -650,6 +679,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
           tz: browserTimeZone(),
           folder_id: filterFolderId,
           entity_id: similarMode ? null : filterEntity?.id ?? null,
+          tag_id: similarMode ? null : filterTagId,
         },
       }
     : { kind: 'ids', docIds: Array.from(selectedIds) };
@@ -686,7 +716,10 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
     }
   };
 
-  const searchEntityOk = !filterEntity || similarMode || searchEntityEcho === filterEntity.id;
+  // A server that predates a filter ignores it: never act on (select all,
+  // export) a set it did not apply. Covers the "Mentions" and tag filters.
+  const searchEntityOk = (!filterEntity || similarMode || searchEntityEcho === filterEntity.id)
+    && (filterTagId === null || similarMode || searchTagEcho === filterTagId);
   const listEntityOk = !filterEntity || listEntityEcho === filterEntity.id;
   // The entity check for whichever set select-all acts on.
   const allEntityOk = hasSearched ? searchEntityOk : listEntityOk;
@@ -924,12 +957,29 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
                     <option key={sp} value={sp}>{sp}</option>
                   ))}
                 </select>
+                {/* Hidden for "similar" results, which no tag narrows (same as the entity chip). */}
+                {!similarMode && (<>
+                  <label htmlFor="search-filter-tag" className="visually-hidden">Filter by tag</label>
+                  <select
+                    id="search-filter-tag"
+                    className="input input-sm"
+                    style={{ width: 'auto', minWidth: 120 }}
+                    value={filterTagId ?? ''}
+                    onChange={e => setFilterTagId(e.target.value ? Number(e.target.value) : null)}
+                  >
+                    <option value="">All tags</option>
+                    {allTags.map(t => (
+                      <option key={t.id} value={t.id}>{t.category}: {t.name}</option>
+                    ))}
+                  </select>
+                </>)}
                 {folderFilter}
                 <button className="btn btn-ghost btn-sm desktop-only" onClick={() => exportSearchCsv(searchQuery, production.id, {
                   sort: searchSort, metadata: lastMetadata, fileType: filterFileType || undefined,
                   sourceParty: filterSourceParty || undefined, sourceType: sourceTypeParam, extras: lastExtras,
                   folderId: filterFolderId ?? undefined,
                   entityId: similarMode ? undefined : filterEntity?.id,
+                  tagId: similarMode ? undefined : filterTagId ?? undefined,
                 })} disabled={!searchEntityOk}
                 title={searchEntityOk ? 'Bates, family, date, from, to, cc, subject and tags for every result' : ENTITY_UPDATING}>
                   Export metadata (CSV)

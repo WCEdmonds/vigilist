@@ -206,6 +206,8 @@ export interface SearchResponse {
   per_page: number;
   /** Echo of the applied "Mentions" filter (absent from servers that predate it). */
   entity_id?: string | null;
+  /** Echo of the applied tag filter (absent from servers that predate it). */
+  tag_id?: number | null;
 }
 
 export interface PaginatedDocuments {
@@ -430,13 +432,61 @@ export interface Annotation {
 
 // ── AI Review ──
 
+export interface ReviewCategory {
+  /** Identifier: ^[a-z][a-z0-9_]{0,19}$. List order is precedence. */
+  name: string;
+  color: string;
+  description: string;
+  /** Tags applied to a document when its AI decision in this category is accepted. */
+  tag_ids?: number[];
+}
+
+/** The documents a review project covers, when it is not the whole matter. */
+export interface ReviewProjectScope {
+  kind: 'saved_search' | 'query';
+  saved_search_id?: number | null;
+  /** The saved search's name (saved_search scopes). */
+  name?: string | null;
+  query: string;
+  include_family: boolean;
+  document_count: number;
+}
+
+/** Scope sent when creating a project: saved_search_id OR query, not both. */
+export interface ReviewScopeInput {
+  saved_search_id?: number;
+  query?: string;
+  include_family?: boolean;
+}
+
+export interface ReviewProjectEstimate {
+  doc_count: number;
+  no_text: number;
+  est_usd: number;
+  model: string;
+}
+
+export interface ReviewProjectStatus {
+  status: string;
+  total_documents: number;
+  processed_documents: number;
+  total_cost_tokens: number;
+  /** AI batches submitted and not yet applied; while > 0 results are still coming in. */
+  pending_batches?: number;
+}
+
 export interface ReviewProject {
   id: number;
   production_id: number;
   name: string;
   prompt_text: string;
   prompt_versions: { version: number; text: string; created_at: string }[];
-  categories: { name: string; color: string; description: string }[];
+  categories: ReviewCategory[];
+  /** null (or absent): the whole matter. */
+  scope?: ReviewProjectScope | null;
+  /** AI batches submitted and not yet applied. */
+  pending_batches?: number;
+  model?: string | null;
   sample_size: number;
   agreement_threshold: number;
   status: string;
