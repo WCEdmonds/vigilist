@@ -24,6 +24,7 @@ from html.parser import HTMLParser
 from typing import NamedTuple
 
 import fitz
+import numpy as np
 
 HEADER_FIELDS = ("from", "to", "cc", "bcc", "date", "subject", "attachments")
 MAX_IMAGED_PAGES = 500
@@ -259,6 +260,38 @@ def _tokens(text: str) -> Counter:
     return Counter(re.findall(r"\w+", text))
 
 
+# A word is in the text layer but not on the page when it is drawn in nearly
+# the colour behind it. Newsletter-style emails (e.g. Microsoft's "Prepare for
+# today's meetings" briefing) set white text inline and its dark background
+# in a <style> block, which the sanitizer drops: the words are white on white,
+# _missing_words finds every one in the text layer, and the produced page
+# looks blank. Checked on the rendered pixels: the spread between the darkest
+# and lightest grey in each word's box. Ink on paper is ~255; antialiased
+# 8pt black text at this resolution still spans >150.
+MIN_WORD_CONTRAST = 60
+_CONTRAST_DPI = 96
+
+
+def _invisible_words(pdf: bytes) -> int:
+    """How many words of the PDF's text layer are not visibly drawn."""
+    scale = _CONTRAST_DPI / 72
+    hidden = 0
+    for page in fitz.open(stream=pdf, filetype="pdf"):
+        words = page.get_text("words")
+        if not words:
+            continue
+        pix = page.get_pixmap(dpi=_CONTRAST_DPI, colorspace=fitz.csGRAY, alpha=False)
+        grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
+        for x0, y0, x1, y1, word, *_ in words:
+            if not re.search(r"\w", word):
+                continue
+            box = grey[max(0, int(y0 * scale)):int(y1 * scale) + 1,
+                       max(0, int(x0 * scale)):int(x1 * scale) + 1]
+            if box.size and int(box.max()) - int(box.min()) < MIN_WORD_CONTRAST:
+                hidden += 1
+    return hidden
+
+
 def _missing_words(expected: str, pdf: bytes) -> int:
     raw = "".join(page.get_text() for page in fitz.open(stream=pdf, filetype="pdf"))
     raw = raw.replace(SOFT_HYPHEN, "")
@@ -355,6 +388,11 @@ def render_email_pages(doc, attachment_names: list[str]) -> EmailPages:
             logger.warning("HTML layout ran past %d pages; retrying as plain text", MAX_IMAGED_PAGES)
             continue
         missing = _missing_words(header_text + " " + body_text, pdf)
+        if missing == 0 and not plain:
+            hidden = _invisible_words(pdf)
+            if hidden:
+                logger.warning("HTML layout drew %d words invisibly; retrying as plain text", hidden)
+                continue
         if missing == 0:
             return EmailPages(pdf=pdf, header_regions=_regions(starts), page_count=pages)
         logger.warning("Email layout dropped %d words (plain=%s); %s", missing, plain,
