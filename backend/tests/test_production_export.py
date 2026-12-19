@@ -450,3 +450,24 @@ def test_dat_blanking_covers_every_column_carrying_the_value():
     assert row["DATESENT"] == "" and row["DATERECEIVED"] == ""
     assert row["SUBJECT"] == "" and row["FILENAME"] == ""
     assert row["REDACTEDFIELDS"] == "DATERECEIVED; DATESENT; FILENAME; SUBJECT"
+
+
+def test_family_range_and_continuity_with_a_left_out_middle_attachment():
+    """A set that leaves out an inline logo (the email's first attachment)
+    has no item for it: the family's BEGATTACH/ENDATTACH span the email and
+    the attachments that were produced, and the numbering has no gap."""
+    email, report, sheet = uuid4(), uuid4(), uuid4()
+    fam = "ACME 000004"   # the logo, ACME 000004 .0001, was left out at lock
+    items = [
+        FakeItem(email, "ACME000001", "ACME000002", 2, "produce", sort_order=1),
+        FakeItem(report, "ACME000003", "ACME000005", 3, "produce", sort_order=2),
+        FakeItem(sheet, "ACME000006", "ACME000006", 1, "withhold", sort_order=3),
+    ]
+    docs = [FakeDoc(email, family_id=fam), FakeDoc(report, family_id=fam),
+            FakeDoc(sheet, family_id=fam)]
+    db = FakeSession(responders=[("FROM documents", FakeResult(items=docs))])
+    rows = asyncio.run(pe.build_dat_rows(db, FakePS(prefix="ACME"), items))
+    assert {(r["BEGATTACH"], r["ENDATTACH"]) for r in rows} == {("ACME000001", "ACME000006")}
+    manifest = pe.compute_manifest(FakePS(prefix="ACME"), items)
+    assert manifest["continuity"] == {"ok": True, "errors": []}
+    assert manifest["counts"]["documents"] == 3 and manifest["counts"]["pages"] == 6

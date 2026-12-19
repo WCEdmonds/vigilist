@@ -31,7 +31,15 @@ const CONFLICT_LABELS: Record<string, string> = {
   needs_pages: 'Needs pages prepared',
   redactions_overridden: 'Has redactions but set to Produce (would ship unredacted)',
   attachment_names_redacted: 'Attachment names are redacted on the parent email, but this attachment ships its filename',
+  inline_withheld: 'Image shown inside a produced email is privileged, redacted or withheld',
+  inline_designation: 'Image shown inside a produced email carries a legend the email doesn\'t',
 };
+
+// Validation lists that inform rather than conflict: shown as their own
+// callouts, never counted toward the conflicts that block the lock.
+const INFORMATIONAL = new Set(['auto_native', 'inline_omitted']);
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /** Manifest counts, with the per-legend designation counts spelled out. */
 function countsLine(counts: Record<string, number | Record<string, number>>): string {
@@ -44,6 +52,47 @@ function countsLine(counts: Record<string, number | Record<string, number>>): st
 const NATIVE_LABELS: Record<string, string> = {
   spreadsheet: 'Spreadsheets', presentation: 'Presentations', audio: 'Audio', video: 'Video',
 };
+
+/** The output options chosen at create, for the draft and locked facts. */
+function OutputFacts({ set }: { set: ProductionSetInfo }) {
+  return (
+    <>
+      <div><dt>Format</dt><dd>{(set.image_format || 'pdf').toUpperCase()}</dd></div>
+      {set.designation && <div><dt>Legend</dt><dd>{set.designation}</dd></div>}
+      {set.volume_max_mb ? <div><dt>Volumes</dt><dd>≤ {set.volume_max_mb} MB</dd></div> : null}
+      {set.native_file_types && set.native_file_types.length > 0 && (
+        <div><dt>Native</dt><dd>{set.native_file_types.join(', ')}</dd></div>
+      )}
+    </>
+  );
+}
+
+/** An informational validation list (not a conflict): a count that opens
+ *  into the documents it covers. */
+function InfoCallout({ kind, items, summary, onOpenDoc }: {
+  kind: string;
+  items: ValidationConflict[];
+  summary: string;
+  onOpenDoc: (id: string) => void;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <details className="pb-callout pb-callout-info">
+      <summary>{summary}</summary>
+      <ul className="pb-conflict-list">
+        {items.slice(0, 25).map(c => (
+          <li key={`${kind}-${c.document_id}`}>
+            <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(c.document_id)}>
+              {c.control_number}
+            </button>
+            <span>{c.detail}</span>
+          </li>
+        ))}
+      </ul>
+      {items.length > 25 && <p className="sf-note">…and {items.length - 25} more</p>}
+    </details>
+  );
+}
 
 // The customer's pair: some documents Confidential, some AEO, some both.
 const STANDARD_DESIGNATIONS = [
@@ -86,6 +135,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   const [imageFormat, setImageFormat] = useState<'pdf' | 'tiff'>('pdf');
   const [nativeTypes, setNativeTypes] = useState<string[]>([]);
   const [volumeCap, setVolumeCap] = useState('');
+  // On by default: a signature logo drawn in its email shouldn't also take
+  // a Bates-stamped page of its own.
+  const [omitInline, setOmitInline] = useState(true);
 
   // draft controls
   const [addTagId, setAddTagId] = useState<number | ''>('');
@@ -165,11 +217,13 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
       image_format: imageFormat,
       native_file_types: nativeTypes,
       volume_max_mb: volumeCap ? Number(volumeCap) : null,
+      omit_inline_attachments: omitInline,
     });
     setSet(s);
     setValidation({ qc_pending: [], privilege_produce: [], no_images: [], received_document: [],
                     needs_pages: [], redactions_overridden: [], attachment_names_redacted: [],
-                    auto_native: [], total: 0 });
+                    inline_withheld: [], inline_designation: [], auto_native: [],
+                    inline_omitted: [], total: 0 });
   });
 
   const handleAdd = (body: { document_ids?: string[]; tag_id?: number }) => run(async () => {
@@ -188,6 +242,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   const noImages = validation?.no_images ?? [];
   // Informational, not a conflict: these ship as natives with a slip sheet.
   const autoNative = validation?.auto_native ?? [];
+  // Informational too: attachments drawn inside their email, left out at
+  // lock. Only said when the set has the option on.
+  const inlineOmitted = set?.omit_inline_attachments ? validation?.inline_omitted ?? [] : [];
 
   // "Prepare pages" state comes from the server per document, not from a
   // flag set on click: a failed email stays in needs_pages, so spinning until
@@ -221,7 +278,10 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
 
   const handleUnlock = () => run(async () => {
     if (!currentSetId) return;
-    if (!window.confirm('Unlocking releases the Bates numbers and discards rendered pages. Continue?')) return;
+    const omitted = set?.omitted_count ?? 0;
+    if (!window.confirm('Unlocking releases the Bates numbers and discards rendered pages.'
+      + (omitted ? ` The ${plural(omitted, 'attachment')} left out (shown inside their email) go back into the set.` : '')
+      + ' Continue?')) return;
     await unlockProductionSet(currentSetId);
     await refresh(currentSetId);
   });
@@ -261,7 +321,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   });
 
   const conflictEntries: [string, ValidationConflict[]][] = validation
-    ? (Object.entries(validation).filter(([k, v]) => k !== 'auto_native' && Array.isArray(v) && v.length > 0) as [string, ValidationConflict[]][])
+    ? (Object.entries(validation).filter(([k, v]) => !INFORMATIONAL.has(k) && Array.isArray(v) && v.length > 0) as [string, ValidationConflict[]][])
     : [];
   const conflictTotal = validation?.total ?? 0;
 
@@ -464,6 +524,18 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   </div>
                 </fieldset>
 
+                <fieldset className="pb-fieldset">
+                  <legend className="input-label">Inline images</legend>
+                  <label className="pb-check">
+                    <input type="checkbox" checked={omitInline} aria-describedby="pb-inline-hint"
+                      onChange={e => setOmitInline(e.target.checked)} />
+                    Leave out small inline images already shown inside their email
+                  </label>
+                  <p className="sf-note" id="pb-inline-hint">
+                    Inline images are drawn in the email’s pages. With this on, the small ones ingest never OCR’d (under 20 KB or under 150 px on a side), with one frame and drawn at full resolution, are not also produced as pages of their own: logos and icons, and any screenshot that small. Larger images, multi-page images and anything with OCR text are produced as well. Applied at lock; unlocking puts them back.
+                  </p>
+                </fieldset>
+
                 <label className="input-label" htmlFor="pb-volume">Volume size cap <span className="pb-optional">optional</span></label>
                 <div className="pb-unit-input">
                   <input id="pb-volume" className="input input-sm" type="number" min={50} value={volumeCap}
@@ -493,6 +565,19 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
           <>
             <div className="pb-body">
               {error && <div className="pb-alert" role="alert">{error}</div>}
+
+              <section className="sf-section" aria-labelledby="pb-settings-title">
+                <div className="sf-head">
+                  <h3 className="sf-title" id="pb-settings-title">Settings</h3>
+                </div>
+                <dl className="pb-facts">
+                  <OutputFacts set={set} />
+                  <div>
+                    <dt>Inline images</dt>
+                    <dd>{set.omit_inline_attachments ? 'Small inline images left out at lock' : 'Attachments produced as well'}</dd>
+                  </div>
+                </dl>
+              </section>
 
               <section className="sf-section" aria-labelledby="pb-docs-title">
                 <div className="sf-head">
@@ -563,24 +648,10 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                     )}
                   </div>
                 )}
-                {autoNative.length > 0 && (
-                  <details className="pb-callout pb-callout-info">
-                    <summary>
-                      {autoNative.length} document{autoNative.length === 1 ? '' : 's'} will be produced natively: no page images
-                    </summary>
-                    <ul className="pb-conflict-list">
-                      {autoNative.slice(0, 25).map(c => (
-                        <li key={`auto_native-${c.document_id}`}>
-                          <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(c.document_id)}>
-                            {c.control_number}
-                          </button>
-                          <span>{c.detail}</span>
-                        </li>
-                      ))}
-                    </ul>
-                    {autoNative.length > 25 && <p className="sf-note">…and {autoNative.length - 25} more</p>}
-                  </details>
-                )}
+                <InfoCallout kind="auto_native" items={autoNative} onOpenDoc={onOpenDoc}
+                  summary={`${plural(autoNative.length, 'document')} will be produced natively: no page images`} />
+                <InfoCallout kind="inline_omitted" items={inlineOmitted} onOpenDoc={onOpenDoc}
+                  summary={`${plural(inlineOmitted.length, 'attachment')} shown inside their email will be left out at lock`} />
                 {conflictTotal === 0 ? (
                   <div className="pb-callout pb-callout-ok">No conflicts. Ready to lock.</div>
                 ) : (
@@ -592,7 +663,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                         </div>
                         <ul className="pb-conflict-list">
                           {items.slice(0, 25).map(c => (
-                            <li key={`${category}-${c.document_id}`}>
+                            <li key={`${category}-${c.document_id}-${c.attachment_document_id ?? ''}`}>
                               <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(c.document_id)}>
                                 {c.control_number}
                               </button>
@@ -610,6 +681,18 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   </div>
                 )}
               </section>
+
+              {/* Before lock is where a new set's emails get fresh pages: a
+                  re-prepared email joins "needs pages" until its job is done. */}
+              {set.omit_inline_attachments && (
+                <p className="sf-note">
+                  Emails prepared before inline images were drawn keep their images as pages of their own until re-prepared: run Check email pages below before locking.
+                </p>
+              )}
+              <EmailPageCheck setId={set.id} name={set.name} prefix={set.prefix} draft
+                batesBegin={null} onOpenDoc={onOpenDoc}
+                onReprepared={() => getProductionSetValidation(set.id).then(setValidation)
+                  .catch(e => console.warn('validation refresh failed:', e))} />
             </div>
 
             <div className="sf-footer pb-footer">
@@ -662,11 +745,12 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
               <dl className="pb-facts">
                 <div><dt>Documents</dt><dd>{set.doc_count}</dd></div>
                 <div><dt>Pages</dt><dd>{set.page_count ?? '—'}</dd></div>
-                <div><dt>Format</dt><dd>{(set.image_format || 'pdf').toUpperCase()}</dd></div>
-                {set.designation && <div><dt>Legend</dt><dd>{set.designation}</dd></div>}
-                {set.volume_max_mb ? <div><dt>Volumes</dt><dd>≤ {set.volume_max_mb} MB</dd></div> : null}
-                {set.native_file_types && set.native_file_types.length > 0 && (
-                  <div><dt>Native</dt><dd>{set.native_file_types.join(', ')}</dd></div>
+                <OutputFacts set={set} />
+                {set.omitted_count > 0 && (
+                  <div>
+                    <dt>Inline images</dt>
+                    <dd>{plural(set.omitted_count, 'attachment')} left out (shown inside their email)</dd>
+                  </div>
                 )}
               </dl>
               {set.conflicts_overridden_by && (
@@ -682,7 +766,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
               )}
             </section>
 
-            <EmailPageCheck setId={set.id} name={set.name} prefix={set.prefix}
+            <EmailPageCheck setId={set.id} name={set.name} prefix={set.prefix} draft={false}
               batesBegin={set.bates_begin} onOpenDoc={onOpenDoc} />
 
             <section className="sf-section" aria-labelledby="pb-render-title">

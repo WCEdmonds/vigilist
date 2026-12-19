@@ -1,10 +1,11 @@
-"""Check email pages: would a set's prepared emails lay out on the same
-number of pages today?
+"""Check email pages: would a set's prepared emails lay out the same today?
 
 A renderer bug laid some plain-text emails out with hundreds of blank lines,
 so emails prepared before the fix have far more pages than the current
-layout gives. This lays each one out again (nothing is stored) and lists
-those that differ, with whether each may be re-prepared (reprepare_refusals).
+layout gives; and emails prepared before inline images were drawn show
+their logos only as separate attachments. This lays each one out again
+(nothing is stored) and lists those whose page count or drawn inline images
+differ, with whether each may be re-prepared (reprepare_refusals).
 
 A set's rendered pages and package are stored apart from its documents'
 page images, so re-preparing never changes what was delivered; but a set
@@ -26,7 +27,7 @@ from sqlalchemy.orm import undefer
 
 from app.models import Annotation, Document, ProductionSet, ProductionSetItem, Redaction
 from app.services.email_pages import render_email_pages
-from app.services.imaging import STALE_IMAGING, attachment_names_by_doc
+from app.services.imaging import STALE_IMAGING, email_family_by_doc, stored_image_loader
 from app.services.production_validation import STALLED_ERROR, prep_state
 from app.services.sql_arrays import ids_match
 
@@ -46,7 +47,7 @@ _LAYOUT_FIELDS = ("email_from", "email_to", "email_cc", "email_bcc", "email_subj
                   "date_sent", "date_received", "email_body_html", "text_content")
 # Everything reprepare_refusals reads.
 _STATE_FIELDS = ("id", "bates_begin", "file_type", "imaged_from", "imaging_status",
-                 "imaging_requested_at")
+                 "imaging_requested_at", "inline_drawn", "inline_replaced")
 
 
 def _candidates(stmt, set_id: int):
@@ -72,14 +73,16 @@ async def check_email_pages(db, ps, offset: int, limit: int) -> dict:
                       Document.bates_begin, Document.id)
             .offset(offset).limit(limit)
         )).all()
-        names = await attachment_names_by_doc(db, [doc for _item, doc in rows])
-        chunk = [_snapshot(item, doc, names.get(doc.id, [])) for item, doc in rows]
+        families = await email_family_by_doc(db, [doc for _item, doc in rows])
+        chunk = [_snapshot(item, doc, families.get(doc.id, [])) for item, doc in rows]
         # Seconds of layout ahead: don't hold a transaction open through them
         # (Neon kills connections idling in one). Only snapshots from here.
         await db.commit()
         results = await _lay_out(chunk)
         checked = len(results)
-        mismatched = [r for r in results if r.error or r.expected != len(r.state.image_paths)]
+        mismatched = [r for r in results if r.error or r.expected != len(r.state.image_paths)
+                      or r.drawn != set(r.state.inline_drawn or [])
+                      or r.replaced != set(r.state.inline_replaced or [])]
         refusals = await reprepare_refusals(db, ps, [r.state for r in mismatched])
         notes = await annotation_counts(db, [r.state.id for r in mismatched])
         mismatched = [_row(r, refusals.get(r.state.id), notes.get(r.state.id, 0))
@@ -92,14 +95,14 @@ async def check_email_pages(db, ps, offset: int, limit: int) -> dict:
             "mismatched": mismatched, "imaging": await imaging_summary(db, ps)}
 
 
-def _snapshot(item, doc, names: list[str]) -> SimpleNamespace:
+def _snapshot(item, doc, family: list) -> SimpleNamespace:
     """Plain copies of what layout and the refusal rules read: the ORM rows
     must never be touched from a worker thread."""
-    state = SimpleNamespace(**{f: getattr(doc, f) for f in _STATE_FIELDS},
+    state = SimpleNamespace(**{f: getattr(doc, f, None) for f in _STATE_FIELDS},
                             image_paths=list(doc.image_paths or []))
     return SimpleNamespace(
         layout=SimpleNamespace(**{f: getattr(doc, f) for f in _LAYOUT_FIELDS}),
-        names=list(names), state=state,
+        names=[m.attachment for m in family], load=stored_image_loader(family), state=state,
         produced_begin=item.bates_begin, produced_end=item.bates_end,
         disposition=item.disposition)
 
@@ -112,10 +115,12 @@ async def _lay_out(chunk: list[SimpleNamespace]) -> list[SimpleNamespace]:
     for entry in chunk:
         if done and time.monotonic() - start > CHECK_TIME_BUDGET_S:
             break
-        entry.expected, entry.error = None, None
+        entry.expected, entry.error, entry.drawn, entry.replaced = None, None, None, None
         try:
-            pages = await asyncio.to_thread(render_email_pages, entry.layout, entry.names)
-            entry.expected = pages.page_count
+            pages = await asyncio.to_thread(render_email_pages, entry.layout, entry.names,
+                                            entry.load)
+            entry.expected, entry.drawn = pages.page_count, set(pages.drawn)
+            entry.replaced = set(pages.replaced)
         except Exception as e:
             logger.warning("Email page check could not lay out %s: %s", entry.state.bates_begin, e)
             entry.error = (str(e) or e.__class__.__name__)[:300]
@@ -128,6 +133,10 @@ def _row(entry: SimpleNamespace, reason: str | None, annotations: int) -> dict:
             "produced_begin": entry.produced_begin, "produced_end": entry.produced_end,
             "disposition": entry.disposition, "pages_now": len(entry.state.image_paths),
             "pages_expected": entry.expected, "error": entry.error,
+            # Inline images drawn now (None: laid out before they were
+            # recorded) and by today's layout (None: it failed).
+            "inline_now": None if entry.state.inline_drawn is None else len(entry.state.inline_drawn),
+            "inline_expected": None if entry.drawn is None else len(entry.drawn),
             "can_reprepare": reason is None, "reason": reason, "annotations": annotations}
 
 

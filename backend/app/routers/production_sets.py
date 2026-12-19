@@ -48,7 +48,9 @@ from app.services.privilege import effective_disposition
 from app.services.production_export import compute_manifest, package_set
 from app.services.production_render import finalize_if_complete, render_batch
 from app.services.privilege_log import build_set_privilege_log_rows, privilege_log_csv
-from app.services.production_validation import NON_OVERRIDABLE, chosen_native, compute_conflicts
+from app.services.production_validation import (
+    INFORMATIONAL, NON_OVERRIDABLE, chosen_native, compute_conflicts,
+)
 from app.services.page_drift import page_drift, page_drift_message
 from app.services.redaction_drift import drift_message, redaction_drift
 from app.services.storage import delete_prefix, get_signed_url
@@ -66,9 +68,13 @@ router = APIRouter(prefix="/api", tags=["production-sets"])
 
 
 async def _load_set(
-    db: AsyncSession, user: User, set_id: int, require_manager: bool = False
+    db: AsyncSession, user: User, set_id: int, require_manager: bool = False,
+    for_update: bool = False,
 ) -> ProductionSet:
-    ps = await db.get(ProductionSet, set_id)
+    # for_update: lock and unlock hold the set's row until they commit, so a
+    # second click waits and then sees the status the first one left.
+    ps = await (db.get(ProductionSet, set_id, with_for_update=True) if for_update
+                else db.get(ProductionSet, set_id))
     if not ps:
         raise HTTPException(status_code=404, detail="Production set not found")
     accessible = await get_accessible_production_ids(db, user)
@@ -79,6 +85,14 @@ async def _load_set(
         if ROLE_RANK.get(role, 0) < ROLE_RANK["manager"]:
             raise HTTPException(status_code=403, detail="Manager or higher role required")
     return ps
+
+
+def _set_out(ps: ProductionSet) -> ProductionSetOut:
+    """getattr: fake-session sets may predate the inline-attachment columns."""
+    out = ProductionSetOut.model_validate(ps)
+    out.omit_inline_attachments = bool(getattr(ps, "omit_inline_attachments", False))
+    out.omitted_count = len(getattr(ps, "omitted_items", None) or [])
+    return out
 
 
 @router.post("/productions/{production_id}/production-sets",
@@ -125,15 +139,18 @@ async def create_production_set(
         image_format=body.image_format,
         native_file_types=list(body.native_file_types or []),
         volume_max_mb=body.volume_max_mb,
+        omit_inline_attachments=bool(body.omit_inline_attachments),
+        omitted_items=None,
     )
     db.add(ps)
     await db.flush()
     await log_action(db, user, "production_set_created", "production_set", str(ps.id),
                      production_id=production_id,
-                     details={"name": body.name, "prefix": body.prefix})
+                     details={"name": body.name, "prefix": body.prefix,
+                              "omit_inline_attachments": ps.omit_inline_attachments})
     await db.commit()
     await db.refresh(ps)
-    return ProductionSetOut.model_validate(ps)
+    return _set_out(ps)
 
 
 @router.get("/productions/{production_id}/production-sets",
@@ -162,7 +179,7 @@ async def list_production_sets(
     spans = await _locked_spans(db, [s.id for s in sets if s.status == "locked"])
     out = []
     for s in sets:
-        o = ProductionSetOut.model_validate(s)
+        o = _set_out(s)
         o.doc_count = counts.get(s.id, 0)
         if s.id in spans:
             o.bates_begin, o.bates_end, o.page_count = spans[s.id]
@@ -208,7 +225,7 @@ async def get_production_set(
         .where(ProductionSetItem.production_set_id == set_id)
         .order_by(ProductionSetItem.sort_order)
     )).scalars().all()
-    out = ProductionSetOut.model_validate(ps)
+    out = _set_out(ps)
     out.doc_count = len(items)
     out.rendered_count = sum(1 for i in items if i.output_path)
     if ps.status == "locked" and items:
@@ -404,7 +421,7 @@ async def lock_production_set(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    ps = await _load_set(db, user, set_id, require_manager=True)
+    ps = await _load_set(db, user, set_id, require_manager=True, for_update=True)
     if ps.status != "draft":
         raise HTTPException(status_code=409, detail="Production set is already locked")
 
@@ -427,9 +444,18 @@ async def lock_production_set(
             parts.append(f"{n} document{' has' if n == 1 else 's have'} no page images "
                          "and can't be produced natively")
         raise HTTPException(status_code=409, detail="; ".join(parts))
+    # Attachments whose images are drawn inside their produced email, when
+    # the set leaves those out: validation's own list (inline_omissions), so
+    # the preview and the lock can't disagree.
+    omit = bool(getattr(ps, "omit_inline_attachments", False))
+    omitted = ([{k: c.get(k) for k in ("document_id", "control_number", "parent_control_number")}
+                for c in conflicts.get("inline_omitted") or []] if omit else [])
+    omitted_ids = {c["document_id"] for c in omitted}
+    if all(str(i.document_id) in omitted_ids for i in items):
+        raise HTTPException(status_code=422, detail="Nothing would be left to produce")
     if conflicts["total"]:
         counts = {k: len(v) for k, v in conflicts.items()
-                  if k != "total" and k != "auto_native"}
+                  if k != "total" and k not in INFORMATIONAL}
         if not (body and body.override_conflicts):
             summary = ", ".join(f"{k}={v}" for k, v in counts.items())
             raise HTTPException(
@@ -478,6 +504,8 @@ async def lock_production_set(
     meta: dict = {}  # document_id -> (disposition, pages, produce_native)
     for (did, control, family_id, custodian, date_sent, date_received,
          page_count, override, file_type, native_path) in doc_rows:
+        if str(did) in omitted_ids:
+            continue
         disposition = effective_disposition(
             has_privilege_tag=did in privileged,
             has_redactions=red_counts.get(did, 0) > 0,
@@ -504,6 +532,8 @@ async def lock_production_set(
         [(m.document_id, meta[m.document_id][1]) for m in ordered],
         ps.prefix, ps.padding, ps.start_number,
     )
+    if not assignments:
+        raise HTTPException(status_code=422, detail="Nothing would be left to produce")
     items_by_doc = {i.document_id: i for i in items}
     for did, sort_order, begin, end in assignments:
         item = items_by_doc[did]
@@ -516,18 +546,32 @@ async def lock_production_set(
         # None falls back to the set's default designation when rendering.
         item.designation = combine_designations(tag_designations.get(did, []))
 
+    # Left out: no longer members (as if removed), recorded for unlock.
+    left_out = [i.document_id for i in items if str(i.document_id) in omitted_ids]
+    if left_out:
+        await db.execute(
+            sa_delete(ProductionSetItem).where(
+                ProductionSetItem.production_set_id == set_id,
+                ids_match(ProductionSetItem.document_id, left_out),
+            )
+        )
+    ps.omitted_items = omitted if omit else None
+
     ps.status = "locked"
     ps.locked_by = user.id
     ps.locked_at = datetime.now(timezone.utc).replace(tzinfo=None)
 
     summary = {
         "doc_count": len(assignments),
-        "page_count": sum(meta[d][1] for d in items_by_doc),
+        "page_count": sum(meta[did][1] for did, *_ in assignments),
         "bates_begin": assignments[0][2],
         "bates_end": assignments[-1][3],
+        "omitted_count": len(omitted),
     }
     await log_action(db, user, "production_set_locked", "production_set", str(set_id),
-                     production_id=ps.production_id, details=summary)
+                     production_id=ps.production_id,
+                     details={**summary,
+                              "omitted_document_ids": [c["document_id"] for c in omitted]})
     await db.commit()
     return ProductionSetLockOut(**summary)
 
@@ -607,7 +651,7 @@ async def unlock_production_set(
 ):
     """Back to draft: releases the Bates numbers and discards rendered pages.
     Refused once packaged — a packaged volume may have been delivered."""
-    ps = await _load_set(db, user, set_id, require_manager=True)
+    ps = await _load_set(db, user, set_id, require_manager=True, for_update=True)
     if ps.status != "locked":
         raise HTTPException(status_code=409, detail="Production set is not locked")
     if ps.package_status not in (None, "not_started", "error"):
@@ -627,13 +671,17 @@ async def unlock_production_set(
                       "designation", "redaction_count", "output_path"):
             setattr(item, field, None)
         item.produce_native = False
+    # Members lock left out (inline attachments) are members again.
+    restored = await _restore_omitted(db, ps, {i.document_id for i in items})
+    ps.omitted_items = None
     ps.status = "draft"
     ps.locked_by = ps.locked_at = None
     ps.render_status, ps.render_error, ps.rendered_at = "not_started", None, None
     ps.package_status, ps.package_error = "not_started", None
     ps.conflicts_overridden_by = ps.conflicts_overridden_at = None
     await log_action(db, user, "production_set_unlocked", "production_set", str(set_id),
-                     production_id=ps.production_id, details={"released": released})
+                     production_id=ps.production_id,
+                     details={"released": released, "restored": len(restored)})
     await db.commit()
     try:
         delete_prefix(f"productions/{ps.production_id}/production_sets/{set_id}/")
@@ -641,6 +689,28 @@ async def unlock_production_set(
         # Orphaned under the set's prefix; re-render overwrites by Bates name.
         logger.exception("Could not delete rendered files for set %s", set_id)
     return await get_production_set(set_id, db=db, user=user)
+
+
+async def _restore_omitted(db: AsyncSession, ps: ProductionSet, current: set) -> list:
+    """Re-add, as draft members, the documents lock left out: those that
+    still exist in the matter and aren't members already."""
+    ids = []
+    for entry in getattr(ps, "omitted_items", None) or []:
+        try:
+            ids.append(UUID(str(entry.get("document_id"))))
+        except (AttributeError, ValueError):
+            continue
+    ids = [i for i in dict.fromkeys(ids) if i not in current]
+    if not ids:
+        return []
+    found = {did for (did,) in (await db.execute(
+        select(Document.id)
+        .where(ids_match(Document.id, ids), Document.production_id == ps.production_id)
+    )).all()}
+    restored = [i for i in ids if i in found]
+    for did in restored:
+        db.add(ProductionSetItem(production_set_id=ps.id, document_id=did))
+    return restored
 
 
 @router.post("/production-sets/render-batch")
@@ -873,7 +943,7 @@ async def reprepare_set_email_pages(
         # page_count stays until imaging replaces it: render's page-drift
         # guard compares it with what each set locked.
         doc.image_paths, doc.ocr_paths = [], []
-        doc.header_regions = doc.imaged_from = None
+        doc.header_regions = doc.imaged_from = doc.inline_drawn = doc.inline_replaced = None
         imaging_router._queue(doc)
     await log_action(db, user, "production_set_pages_reprepared", "production_set", str(set_id),
                      production_id=ps.production_id,

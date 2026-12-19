@@ -8,7 +8,14 @@ any ingested PDF. While laying out page 1 the box of each header line is
 recorded, so a redaction over e.g. the Subject line can blank that column in
 the load file.
 
-Pure: no DB, no storage, no network (remote resources are stripped first).
+Inline images (cid: references to image attachments in the email's
+family, and data: images) are drawn in place, sized to fit (email_images).
+EmailPages.drawn lists the attachments whose images the pages draw, and
+EmailPages.replaced those of them the drawing stands in for (logos and
+icons): only these are left off the Attachments: line.
+
+Pure: no DB, no storage, no network (remote resources are stripped first;
+an inline image's bytes come through the load function the caller passes).
 """
 
 from __future__ import annotations
@@ -20,11 +27,14 @@ import re
 import unicodedata
 from collections import Counter
 from datetime import timezone
+from collections.abc import Callable, Sequence
 from html.parser import HTMLParser
 from typing import NamedTuple
 
 import fitz
 import numpy as np
+
+from app.services.email_images import Attachment, ImagePlan
 
 HEADER_FIELDS = ("from", "to", "cc", "bcc", "date", "subject", "attachments")
 MAX_IMAGED_PAGES = 500
@@ -42,7 +52,7 @@ _DROP = {"script", "style", "iframe", "object", "embed", "form", "head", "title"
 # Elements dropped on their own (void or harmless wrappers).
 _SKIP = {"link", "meta", "base", "input", "button", "select", "textarea"}
 _URL_ATTRS = {"src", "href", "background", "srcset", "poster", "action", "formaction"}
-_VOID = {"br", "hr", "img", "wbr", "col", "area", "source", "track"}
+_VOID = {"br", "hr", "img", "image", "wbr", "col", "area", "source", "track"}
 
 
 class EmailPages(NamedTuple):
@@ -51,13 +61,20 @@ class EmailPages(NamedTuple):
     # push later fields onto page 2).
     header_regions: dict[str, list[dict]]
     page_count: int
+    # Keys (document ids) of the attachments whose images these pages draw.
+    drawn: tuple[str, ...] = ()
+    # Of those, the ones drawn as a whole (small single-frame images at about
+    # the size the email gives them): not on the Attachments: line.
+    replaced: tuple[str, ...] = ()
 
 
 class _Sanitizer(HTMLParser):
-    def __init__(self):
+    def __init__(self, images: ImagePlan | None = None):
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self.dropping = 0
+        self.images = images
+        self.tables = 0
 
     def handle_starttag(self, tag, attrs):
         if tag in _DROP:
@@ -66,12 +83,23 @@ class _Sanitizer(HTMLParser):
             return
         if self.dropping or tag in _SKIP:
             return
+        # MuPDF draws <image> as <img>: both go through the plan, so every
+        # image drawn is sized, checked and recorded.
+        if tag in ("img", "image") and self.images is not None:
+            markup = self.images.img({k.lower(): v or "" for k, v in attrs}, self.tables > 0)
+            if markup:
+                self.out.append(markup)
+            return
+        if tag == "table":
+            self.tables += 1
         kept = []
         for name, value in attrs:
             value = value or ""
             if name.startswith("on"):
                 continue
-            if name in _URL_ATTRS and not value.strip().lower().startswith("data:"):
+            # With a plan, images come only from it: no data: URL elsewhere.
+            if name in _URL_ATTRS and (self.images is not None
+                                       or not value.strip().lower().startswith("data:")):
                 continue
             if name == "style":
                 low = value.replace(" ", "").lower()
@@ -86,6 +114,8 @@ class _Sanitizer(HTMLParser):
             return
         if self.dropping or tag in _SKIP or tag in _VOID:
             return
+        if tag == "table":
+            self.tables = max(0, self.tables - 1)
         self.out.append(f"</{tag}>")
 
     def handle_data(self, data):
@@ -93,11 +123,12 @@ class _Sanitizer(HTMLParser):
             self.out.append(html_lib.escape(data, quote=False))
 
 
-def sanitize_body_html(html: str) -> str:
+def sanitize_body_html(html: str, images: ImagePlan | None = None) -> str:
     """Strip scripts, embedded objects, hidden content and every non-data:
     URL, so laying the email out never fetches anything or shows less than
-    the reviewer could see."""
-    parser = _Sanitizer()
+    the reviewer could see. With images, every <img> is drawn as the plan
+    decides (resolved, sized, or dropped)."""
+    parser = _Sanitizer(images)
     parser.feed(html or "")
     parser.close()
     return "".join(parser.out)
@@ -118,11 +149,18 @@ def _date_text(doc) -> str:
 _CSS = "body{font-family:sans-serif} p{margin:0 0 3pt 0}"
 
 
-def _header_values(doc, attachment_names: list[str]) -> dict[str, str]:
+def _names(attachments: Sequence[str | Attachment], replaced: frozenset[str] = frozenset()) -> list[str]:
+    """The Attachments: line: every family member but those an inline
+    drawing replaces."""
+    return [a if isinstance(a, str) else a.name for a in attachments
+            if isinstance(a, str) or not (a.key and a.key in replaced)]
+
+
+def _header_values(doc, attachment_names: Sequence[str | Attachment]) -> dict[str, str]:
     return {
         "from": doc.email_from, "to": doc.email_to, "cc": doc.email_cc,
         "bcc": doc.email_bcc, "date": _date_text(doc), "subject": doc.email_subject,
-        "attachments": "; ".join(attachment_names),
+        "attachments": "; ".join(_names(attachment_names)),
     }
 
 
@@ -205,10 +243,15 @@ def _plain_paragraphs(text: str) -> str:
     return "".join(out)
 
 
-def email_html(doc, attachment_names: list[str], plain: bool = False) -> str:
+def email_html(doc, attachment_names: Sequence[str | Attachment], plain: bool = False,
+               images: ImagePlan | None = None) -> str:
     """Header block (top-level paragraphs, no wrapper), a marker, then the
     body: sanitized HTML, or as plain paragraphs (the HTML's own text when
     there is HTML, else text_content) when plain=True or there is no HTML."""
+    return _header_html(doc, attachment_names) + _body_html(doc, plain, images)
+
+
+def _header_html(doc, attachment_names: Sequence[str | Attachment]) -> str:
     values = _header_values(doc, attachment_names)
     rows = []
     for field in HEADER_FIELDS:
@@ -218,13 +261,16 @@ def email_html(doc, attachment_names: list[str], plain: bool = False) -> str:
         rows.append(f'<p id="hdr-{field}">'
                     f"<b>{_LABELS[field]}</b> {html_lib.escape(_breakable(value))}</p>")
     rows.append('<hr id="hdr-end"/>')
+    return "".join(rows)
+
+
+def _body_html(doc, plain: bool, images: ImagePlan | None = None) -> str:
     if doc.email_body_html and not plain:
         # Text nodes only carry U+FFFD as data; swapping it here keeps the
         # HTML layout (the viewer's own copy of the body is untouched).
-        body = sanitize_body_html(doc.email_body_html).replace(REPLACEMENT_CHAR, REPLACEMENT_SHOWN_AS)
-    else:
-        body = _plain_paragraphs(_plain_body(doc))
-    return "".join(rows) + body
+        return sanitize_body_html(doc.email_body_html, images).replace(
+            REPLACEMENT_CHAR, REPLACEMENT_SHOWN_AS)
+    return _plain_paragraphs(_plain_body(doc))
 
 
 def _plain_body(doc) -> str:
@@ -259,8 +305,12 @@ class _TextOf(HTMLParser):
 
 
 def _html_text(html: str) -> str:
+    return _text_of(sanitize_body_html(html))
+
+
+def _text_of(sanitized: str) -> str:
     parser = _TextOf()
-    parser.feed(sanitize_body_html(html))
+    parser.feed(sanitized)
     parser.close()
     return "".join(parser.parts)
 
@@ -338,7 +388,9 @@ def _layout(html: str):
     maps each hdr-* id to the (page, y in points) its element begins at."""
     story = fitz.Story(html=html, user_css=_CSS)
     buf = io.BytesIO()
-    writer = fitz.DocumentWriter(buf)
+    # Compressed: an inline PNG's pixels go in raw otherwise (a 22 KB image
+    # made an 11 MB PDF).
+    writer = fitz.DocumentWriter(buf, "compress")
     starts: dict[str, tuple[int, float]] = {}
 
     def record(pos):
@@ -384,35 +436,97 @@ def _regions(starts: dict[str, tuple[int, float]]) -> dict[str, list[dict]]:
     return out
 
 
-def render_email_pages(doc, attachment_names: list[str]) -> EmailPages:
+def render_email_pages(doc, attachment_names: Sequence[str | Attachment] = (),
+                       load_image: Callable[[str], bytes | None] | None = None) -> EmailPages:
     """Lay the email out on Letter pages and prove nothing was dropped: every
     word must reach the PDF. An HTML body that doesn't lay out completely is
-    laid out again as plain text; if that still loses words, ValueError
-    (never a silently partial email). ValueError past MAX_IMAGED_PAGES too."""
-    header_text = " ".join(_LABELS[f] + " " + (v or "")
-                           for f, v in _header_values(doc, attachment_names).items()
-                           if (v or "").strip() or f == "subject")
-    attempts = [False, True] if doc.email_body_html else [True]
-    for plain in attempts:
-        html = email_html(doc, attachment_names, plain=plain)
-        body_text = _plain_body(doc) if plain else _html_text(doc.email_body_html)
+    laid out again without its attachments' images, then as plain text; if
+    that still loses words, ValueError (never a silently partial email).
+    ValueError past MAX_IMAGED_PAGES too.
+
+    attachment_names: the family's other members, in order, as names or as
+    Attachment (whose image a cid: or data: image in the body may draw;
+    load_image(key) returns its bytes). An attachment drawn inline is listed
+    in EmailPages.drawn, and also in EmailPages.replaced (and left off the
+    Attachments: line) when the drawing stands in for it; one whose image
+    would not land wholly on a page is left out of the body instead."""
+    attachments = list(attachment_names)
+    cache: dict = {}
+    # (plain, draw attachments' images, draw images read through a cid:):
+    # every image; then data: images only (what was drawn before cid: images
+    # were); then no attachment's image; then plain text.
+    attempts: list[tuple[bool, bool, bool]] = []
+    if doc.email_body_html:
+        attempts += [(False, True, True), (False, True, False), (False, False, False)]
+    attempts.append((True, False, False))
+    missing = 0
+    with_cid = with_keys = False
+    for plain, keyed, cid in attempts:
+        if not plain and ((keyed and not cid and not with_cid)
+                          or (not keyed and not with_keys)):
+            continue  # the same layout as an attempt before
+        plan = None if plain else ImagePlan(attachments, load_image, keyed=keyed,
+                                            cache=cache, cid=cid)
         try:
-            pdf, pages, starts = _layout(html)
+            result, missing = _attempt(doc, attachments, plain, plan)
         except ValueError:
             # A block Story can't split repeats onto page after page; the
             # plain-text layout has no such blocks. Genuinely huge stays an error.
             if plain:
                 raise
-            logger.warning("HTML layout ran past %d pages; retrying as plain text", MAX_IMAGED_PAGES)
-            continue
+            logger.warning("HTML layout ran past %d pages; retrying with fewer images",
+                           MAX_IMAGED_PAGES)
+            result = None
+        if result is not None:
+            return result
+        if plan is not None:
+            with_cid = with_cid or plan.used_cid
+            with_keys = with_keys or bool(plan.keys())
+    raise ValueError(f"could not lay out the whole email ({missing} words would be missing)")
+
+
+# Rounds of leaving out attachment images that did not land on a page (and
+# of putting back on the Attachments: line those drawn below their pixels).
+_IMAGE_ROUNDS = 4
+
+
+def _attempt(doc, attachments, plain: bool, plan: ImagePlan | None
+             ) -> tuple[EmailPages | None, int]:
+    """One layout: (pages, 0) when every word made it, else (None, missing)."""
+    for _round in range(_IMAGE_ROUNDS):
+        if plan is not None:
+            plan.reset()
+        body = _body_html(doc, plain, plan)
+        drawn = plan.keys() if plan is not None else frozenset()
+        replaced = plan.replaced() if plan is not None else frozenset()
+        names = _names(attachments, replaced)
+        header = _header_html(doc, names)
+        pdf, pages, starts = _layout(header + body)
+        if plan is not None:
+            off, low = plan.check(pdf)
+            if off:
+                logger.warning("%d inline attachment image(s) not wholly on the page; "
+                               "leaving them out of the body", len(off))
+                plan.exclude |= off
+            plan.not_replacing |= low  # the Attachments: line lists them again
+            if off or low:
+                continue
+        header_text = " ".join(_LABELS[f] + " " + (v or "")
+                               for f, v in _header_values(doc, names).items()
+                               if (v or "").strip() or f == "subject")
+        # The words of the body as laid out: with images, each is spaced
+        # from its neighbours (U+FFFD shown as "?" splits words alike).
+        body_text = _plain_body(doc) if plain else _text_of(body)
         missing = _missing_words(header_text + " " + body_text, pdf)
         if missing == 0 and not plain:
             hidden = _invisible_words(pdf)
             if hidden:
-                logger.warning("HTML layout drew %d words invisibly; retrying as plain text", hidden)
-                continue
+                logger.warning("HTML layout drew %d words invisibly; retrying", hidden)
+                return None, 0
         if missing == 0:
-            return EmailPages(pdf=pdf, header_regions=_regions(starts), page_count=pages)
-        logger.warning("Email layout dropped %d words (plain=%s); %s", missing, plain,
-                       "retrying as plain text" if not plain else "giving up")
-    raise ValueError(f"could not lay out the whole email ({missing} words would be missing)")
+            return EmailPages(pdf=pdf, header_regions=_regions(starts), page_count=pages,
+                              drawn=tuple(sorted(drawn)), replaced=tuple(sorted(replaced))), 0
+        logger.warning("Email layout dropped %d words (plain=%s)", missing, plain)
+        return None, missing
+    logger.warning("Inline images still off the page after %d rounds", _IMAGE_ROUNDS)
+    return None, 0

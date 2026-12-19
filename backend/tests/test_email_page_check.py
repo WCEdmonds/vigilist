@@ -59,7 +59,8 @@ def _db(docs=(), items=None, total=None, members=None, redacted=(), locked=(), n
             by_id = {d.id: d for d in docs}
             return FakeResult(rows=[(i, by_id[i.document_id]) for i in items])
         if "documents.file_name" in sql:
-            return FakeResult(rows=list(names))
+            # (production, family, id, name[, file_type, sha256, native_path, parent])
+            return FakeResult(rows=[tuple(r) + (None,) * (8 - len(r)) for r in names])
         if "FROM redactions" in sql:
             return FakeResult(rows=[(d,) for d in redacted])
         if "FROM annotations" in sql:
@@ -78,11 +79,12 @@ def _db(docs=(), items=None, total=None, members=None, redacted=(), locked=(), n
     return FakeSession(get_objects=get_objects or {}, responders=[("", route)])
 
 
-def _render(pages=3, seen=None):
-    def fake(email, names):
+def _render(pages=3, seen=None, drawn=()):
+    def fake(email, names, load=None):
         if seen is not None:
             seen.append((email, names))
-        return SimpleNamespace(page_count=pages(email) if callable(pages) else pages)
+        return SimpleNamespace(page_count=pages(email) if callable(pages) else pages,
+                               drawn=tuple(drawn), replaced=tuple(drawn))
     return fake
 
 
@@ -97,9 +99,9 @@ def test_lists_emails_whose_page_count_changed_and_skips_the_rest(monkeypatch):
     db = _db([long, same])
     seen = []
 
-    def fake(email, names):
+    def fake(email, names, load=None):
         seen.append(db.commits)
-        return SimpleNamespace(page_count=3)
+        return SimpleNamespace(page_count=3, drawn=(), replaced=())
 
     monkeypatch.setattr(epc, "render_email_pages", fake)
     out = _check(db)
@@ -108,7 +110,8 @@ def test_lists_emails_whose_page_count_changed_and_skips_the_rest(monkeypatch):
     assert out["mismatched"] == [{
         "document_id": str(long.id), "control_number": "ACME 000001",
         "produced_begin": "PROD000001", "produced_end": "PROD000023", "disposition": "produce",
-        "pages_now": 23, "pages_expected": 3, "error": None, "can_reprepare": True, "reason": None,
+        "pages_now": 23, "pages_expected": 3, "error": None,
+        "inline_now": None, "inline_expected": 0, "can_reprepare": True, "reason": None,
         "annotations": 0}]
     assert out["imaging"] == {"queued": 0, "running": 0, "failed": []}
 
@@ -123,14 +126,53 @@ def test_layout_gets_a_plain_snapshot_and_the_family_names(monkeypatch):
     (email, names), = seen
     assert isinstance(email, SimpleNamespace) and email is not doc
     assert email.email_body_html == "<p>Hi</p>" and email.text_content == "Hello ACME."
-    assert names == ["budget.xlsx"]
+    assert [a.name for a in names] == ["budget.xlsx"]
     assert any("documents.email_body_html" in q for q in db.executed if "LIMIT" in q)
+
+
+def test_lists_emails_whose_inline_images_would_change_at_the_same_page_count(monkeypatch):
+    """Emails prepared before inline images were drawn: same page count, but
+    today's layout draws their logos (and shortens the Attachments: line)."""
+    old = _doc(1, pages=3)                              # never recorded: None
+    same = _doc(2, pages=3, inline_drawn=["k-logo"], inline_replaced=["k-logo"])  # already drawn
+    gone = _doc(3, pages=3, inline_drawn=["k-logo"], inline_replaced=["k-logo"])  # no longer
+    db = _db([old, same, gone])
+
+    def fake(email, names, load=None):
+        drawn = () if email.email_subject == "gone" else ("k-logo",)
+        return SimpleNamespace(page_count=3, drawn=drawn, replaced=drawn)
+
+    monkeypatch.setattr(epc, "render_email_pages", fake)
+    for doc, subject in ((old, "old"), (same, "same"), (gone, "gone")):
+        doc.email_subject = subject
+    rows = {r["document_id"]: r for r in _check(db)["mismatched"]}
+    assert set(rows) == {str(old.id), str(gone.id)}
+    assert (rows[str(old.id)]["inline_now"], rows[str(old.id)]["inline_expected"]) == (None, 1)
+    assert (rows[str(gone.id)]["inline_now"], rows[str(gone.id)]["inline_expected"]) == (1, 0)
+    assert rows[str(old.id)]["pages_now"] == rows[str(old.id)]["pages_expected"] == 3
+
+
+def test_lists_an_email_whose_drawn_images_would_now_stay_attachments(monkeypatch):
+    """Same images drawn, but the drawing no longer stands in for one (it is
+    a screenshot): the Attachments: line and what a set may leave out change."""
+    doc = _doc(1, pages=3, inline_drawn=["k-shot"], inline_replaced=["k-shot"])
+    db = _db([doc])
+    monkeypatch.setattr(epc, "render_email_pages", lambda email, names, load=None: SimpleNamespace(
+        page_count=3, drawn=("k-shot",), replaced=()))
+    [row] = _check(db)["mismatched"]
+    assert (row["inline_now"], row["inline_expected"]) == (1, 1)
+
+
+def test_an_email_with_no_inline_images_and_none_recorded_is_not_listed(monkeypatch):
+    db = _db([_doc(1, pages=3)])
+    monkeypatch.setattr(epc, "render_email_pages", _render(3))
+    assert _check(db)["mismatched"] == []
 
 
 def test_a_layout_error_is_listed_and_cannot_be_reprepared_blindly(monkeypatch):
     doc = _doc(1, pages=3)
 
-    def boom(email, names):
+    def boom(email, names, load=None):
         raise ValueError("could not lay out the whole email " + "x" * 500)
 
     monkeypatch.setattr(epc, "render_email_pages", boom)

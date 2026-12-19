@@ -32,7 +32,7 @@ def test_email_redaction_pipeline(monkeypatch):
         date_received=None, email_body_html="<p>Please wire to account 4417-1234 by Friday.</p>",
         text_content=None)
 
-    images, ocrs, count, regions = im.build_pages(doc, "email", [], ocr_fn=lambda jpeg: None)
+    images, ocrs, count, regions, _drawn, _replaced = im.build_pages(doc, "email", [], ocr_fn=lambda jpeg: None)
     sidecar = json.loads(stored[ocrs[0]])
     acct = next(w for w in sidecar["words"] if w["t"].startswith("4417"))
     subj = regions["subject"][0]

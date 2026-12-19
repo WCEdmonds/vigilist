@@ -68,6 +68,11 @@ export default function ProductionSetsPanel({ productionId, tags, selectedIds, s
           <span style={{ fontWeight: 600 }}>{s.name}</span>
           <span style={{ display: 'flex', gap: 'var(--space-3)', alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-neutral-600)' }}>
             <span>{s.doc_count} docs</span>
+            {s.omitted_count > 0 && (
+              <span title="Attachments left out at lock: their images show inside their email">
+                {s.omitted_count} inline left out
+              </span>
+            )}
             {s.bates_begin && <span>{s.bates_begin} – {s.bates_end}</span>}
             <span style={{ padding: '2px 8px', background: 'rgba(44,62,107,0.06)', borderRadius: 'var(--radius-sm)' }}>
               {statusChip(s)}

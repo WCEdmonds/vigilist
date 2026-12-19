@@ -7,8 +7,15 @@ Dispositions are derived live so validation works on draft sets.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import os
+import re
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +28,8 @@ from app.models import (
     RedactionQCDecision,
     Tag,
 )
+from app.services.designations import combine_designations
+from app.services.email_images import is_image_name
 from app.services.sql_arrays import ids_match, strings_match
 from app.services.families import is_attachment
 from app.services.imaging import STALE_IMAGING, imaging_kind, native_first
@@ -32,7 +41,9 @@ from app.services.redacted_metadata import blanked_fields
 # redactions, which must never go out as an unredacted native).
 NON_OVERRIDABLE = frozenset({"needs_pages", "no_images"})
 # Informational lines, not conflicts: they don't count toward total.
-INFORMATIONAL = frozenset({"auto_native"})
+# inline_omitted: attachments lock will leave out (their images are drawn
+# inside their produced email's pages).
+INFORMATIONAL = frozenset({"auto_native", "inline_omitted"})
 
 
 def chosen_native(file_type: str | None, native_path: str | None,
@@ -91,11 +102,250 @@ def prep_state(imaging_status: str | None, requested_at, now) -> str:
     return "not_started"
 
 
+# ── Inline images drawn inside email pages ───────────────────────────────────
+# Laying an email out on pages draws its inline images inside the email and
+# records, in the email's inline_drawn, which family attachment documents
+# those images are, and in inline_replaced which of them the drawing stands
+# in for (small single-frame logos and icons drawn at about their size; see
+# email_images). Each is still a document of its own: a set may leave a
+# replaced one out (omit_inline_attachments), and an image that must not be
+# produced, or that carries a stricter legend, shows anyway inside the
+# email's pages.
+
+@dataclass(frozen=True)
+class InlineMember:
+    """What the inline-image rules need to know about one set member."""
+    id: Any
+    control_number: str | None
+    disposition: str            # effective: produce | redact_in_part | withhold
+    native: str | None          # native_mode(): "chosen", "auto", or None (images)
+    has_images: bool
+    imaged_from: str | None
+    inline_drawn: tuple         # str ids of the attachments its pages draw
+    sensitive: str | None       # why its image must not show (None: it may)
+    inline_replaced: tuple = ()  # of inline_drawn, those the drawing stands in for
+    designation: str | None = None  # the legend its pages get (own, else the set's)
+    pages: int | None = None    # its own page count, when known
+    has_text: bool = False      # extracted or OCR'd text of its own
+    # Its own designation tags only. What a drawn image must not lose: the
+    # set's default is no legend of the image's own, and an email whose own
+    # legend replaces the default isn't lowering it.
+    own_designation: str | None = None
+
+
+@dataclass(frozen=True)
+class InlineOther:
+    """A drawn attachment that isn't a member of the set."""
+    control_number: str | None
+    sensitive: str | None
+    designation: str | None     # its own designation tags only
+
+
+def inline_sensitivity(privileged: bool, redactions: int, override: str | None) -> str | None:
+    """Why a document's image must not be shown as is: privilege-tagged,
+    redacted, or set to withhold / redact in part. None: plain produce."""
+    if privileged:
+        return "privilege-tagged"
+    if redactions:
+        return "has redactions"
+    if override == "withhold":
+        return "set to withhold"
+    if override == "redact_in_part":
+        return "set to redact in part"
+    return None
+
+
+def _legend_parts(designation: str | None) -> frozenset:
+    """combine_designations joins a document's legends with " – "."""
+    return frozenset(p.strip() for p in (designation or "").split(" – ") if p.strip())
+
+
+def legend_covers(parent: str | None, attachment: str | None) -> bool:
+    """The parent's legend carries every legend the attachment's would."""
+    return _legend_parts(attachment) <= _legend_parts(parent)
+
+
+def _canonical(value) -> str:
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        return str(value)
+
+
+def _drawn(inline_drawn) -> tuple:
+    """inline_drawn as canonical str ids (NULL / JSON null: nothing recorded)."""
+    return tuple(_canonical(x) for x in inline_drawn) if isinstance(inline_drawn, list) else ()
+
+
+def _produced_as_images(p: InlineMember) -> bool:
+    return p.native is None and p.disposition in ("produce", "redact_in_part")
+
+
+def _draws_in_produced_pages(p: InlineMember) -> bool:
+    """P's current pages are an email layout that will be produced as images."""
+    return bool(p.inline_drawn) and p.has_images and p.imaged_from == "email" \
+        and _produced_as_images(p)
+
+
+def inline_omissions(members: dict, omit: bool) -> list[dict]:
+    """The members lock leaves out of a set that omits inline attachments.
+    Shared by validation (its inline_omitted preview) and lock (which takes
+    that list), so the two can't disagree.
+
+    members: str(document id) -> InlineMember. An attachment A is left out
+    only when all of these hold:
+    - A is a member, plain produce (no privilege tag, no redactions, no
+      withhold/redact override), not one of the set's native types, and
+      draws no other document itself;
+    - A is a small image (a logo, an icon, or a screenshot that small): at
+      most one page and no text of its own (ingest OCRs every image bigger
+      than that), so nothing of it is lost;
+    - some member email P produced as images draws A inside the pages it has
+      now and that drawing stands in for A (P's inline_replaced);
+    - P is produced unredacted (a redaction could cover the image, leaving A
+      shown nowhere), and P's legend carries A's own designation tags (A's
+      content must not go out under a lesser legend, or none; the set's
+      default legend is no tag of A's own).
+    Returns {document_id, control_number, parent_control_number} by control
+    number.
+    """
+    if not omit:
+        return []
+    parents: dict[str, list[InlineMember]] = {}
+    for p in members.values():
+        if _draws_in_produced_pages(p) and p.disposition == "produce":
+            for aid in p.inline_replaced:
+                if aid in p.inline_drawn:
+                    parents.setdefault(aid, []).append(p)
+    drawing = {str(p.id) for p in members.values() if p.inline_drawn}
+    out = []
+    for aid, drawn_in in parents.items():
+        a = members.get(aid)
+        if (a is None or aid in drawing or a.disposition != "produce"
+                or a.sensitive or a.native == "chosen"
+                or (a.pages or 0) > 1 or a.has_text):
+            continue
+        covering = [p for p in drawn_in if legend_covers(p.designation, a.own_designation)]
+        if not covering:
+            continue
+        parent = min(covering, key=lambda p: p.control_number or "")
+        out.append({"document_id": aid, "control_number": a.control_number,
+                    "parent_control_number": parent.control_number})
+    out.sort(key=lambda e: e["control_number"] or "")
+    return out
+
+
+def _lookup(aid: str, members: dict, others: dict) -> InlineOther:
+    a = members.get(aid)
+    if a is not None:
+        return InlineOther(a.control_number, a.sensitive, a.own_designation)
+    o = others.get(aid)
+    if isinstance(o, InlineOther):
+        return o
+    if isinstance(o, tuple):  # (control number, sensitivity)
+        return InlineOther(o[0], o[1] if len(o) > 1 else None, o[2] if len(o) > 2 else None)
+    return InlineOther(None, None, None)
+
+
+def inline_exposures(members: dict, others: dict, left_out: set) -> list[dict]:
+    """inline_withheld conflicts: a member email produced as images whose
+    pages draw an attachment that is privilege-tagged, redacted, or set to
+    withhold / redact in part — the image would show there.
+
+    members: str(id) -> InlineMember; others: str(id) -> InlineOther for
+    drawn attachments that aren't members. One entry per (email,
+    attachment), naming the email (where the image shows) and the
+    attachment."""
+    out = []
+    for p in members.values():
+        if not p.inline_drawn or str(p.id) in left_out or not _produced_as_images(p):
+            continue
+        for aid in p.inline_drawn:
+            if aid == str(p.id):
+                continue
+            a = _lookup(aid, members, others)
+            if not a.sensitive:
+                continue
+            name = a.control_number or "an attachment"
+            if p.disposition == "redact_in_part":
+                detail = (f"its pages draw the image of {name} ({a.sensitive}). This email "
+                          "is redacted in part: if a redaction covers that image, override; "
+                          "otherwise it shows there")
+            else:
+                detail = (f"its pages draw the image of {name} ({a.sensitive}), "
+                          "which would show there unredacted")
+            out.append({
+                "document_id": str(p.id), "control_number": p.control_number,
+                "attachment_document_id": aid, "attachment_control_number": a.control_number,
+                "detail": detail})
+    out.sort(key=lambda e: (e["control_number"] or "", e["attachment_control_number"] or ""))
+    return out
+
+
+def inline_legends(members: dict, others: dict, left_out: set) -> list[dict]:
+    """inline_designation conflicts: a member email produced as images whose
+    pages draw an attachment tagged with a legend the email's pages don't
+    carry (Attorneys' Eyes Only drawn inside a Confidential email): that
+    image goes out under the lesser legend there. An untagged attachment
+    has no legend of its own to lose."""
+    out = []
+    for p in members.values():
+        if not p.inline_drawn or str(p.id) in left_out or not _produced_as_images(p):
+            continue
+        for aid in p.inline_drawn:
+            if aid == str(p.id):
+                continue
+            a = _lookup(aid, members, others)
+            if a.sensitive or legend_covers(p.designation, a.designation):
+                continue   # a sensitive one is inline_withheld already
+            out.append({
+                "document_id": str(p.id), "control_number": p.control_number,
+                "attachment_document_id": aid, "attachment_control_number": a.control_number,
+                "detail": f"its pages draw the image of {a.control_number or 'an attachment'}, "
+                          f"tagged {a.designation}, under "
+                          + (f"this email's legend {p.designation}" if p.designation
+                             else "no legend")})
+    out.sort(key=lambda e: (e["control_number"] or "", e["attachment_control_number"] or ""))
+    return out
+
+
+_DATA_IMAGE = re.compile(r"data:image/[a-z0-9.+-]+;base64,([a-z0-9+/=\s]+)", re.I)
+
+
+def data_image_hashes(html: str | None) -> set[str]:
+    """sha256 of every base64 data: image in an email body: what an email
+    laid out before inline images were recorded may draw (that layout kept
+    every data: image and dropped every other URL)."""
+    out = set()
+    for m in _DATA_IMAGE.finditer(html or ""):
+        try:
+            data = base64.b64decode(re.sub(r"\s", "", m.group(1)))
+        except (binascii.Error, ValueError):
+            continue
+        out.add(hashlib.sha256(data).hexdigest())
+    return out
+
+
+def _needs_body_check(p: InlineMember, images: list, members: dict, others: dict) -> bool:
+    """An email laid out before inline images were recorded, produced as
+    images, with an image of its own that must not show or carries a legend
+    its pages don't: whether its body draws one is worth reading it for."""
+    if not (p.has_images and _produced_as_images(p)):
+        return False
+    for aid, _sha in images:
+        a = _lookup(aid, members, others)
+        if a.sensitive or not legend_covers(p.designation, a.designation):
+            return True
+    return False
+
+
 async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
                             doc_ids: list) -> dict:
     out: dict = {"qc_pending": [], "privilege_produce": [], "no_images": [],
                  "received_document": [], "needs_pages": [], "redactions_overridden": [],
-                 "attachment_names_redacted": [], "auto_native": [], "total": 0}
+                 "attachment_names_redacted": [], "auto_native": [],
+                 "inline_withheld": [], "inline_designation": [], "inline_omitted": [],
+                 "total": 0}
     if not doc_ids:
         return out
 
@@ -106,19 +356,109 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
         .where(ids_match(Document.id, doc_ids))
     )).all()
 
+    # Emails whose pages draw family attachments inline (JSON null reads as None).
+    inline = {did: (imaged_from, _drawn(drawn), _drawn(replaced))
+              for did, imaged_from, drawn, replaced in (await db.execute(
+                  select(Document.id, Document.imaged_from, Document.inline_drawn,
+                         Document.inline_replaced)
+                  .where(ids_match(Document.id, doc_ids), Document.inline_drawn.is_not(None))
+              )).all()}
+    member_keys = {str(d) for d in doc_ids}
+
+    # Emails laid out before inline images were recorded (inline_drawn never
+    # set): that layout drew every data: image in the body. Their own image
+    # attachments, by hash, may be drawn there (checked below, reading the
+    # body only of an email where one would matter).
+    legacy_images: dict = {}   # email id -> [(str attachment id, sha256)]
+    legacy = {did: (family, control) for did, family, control in (await db.execute(
+        select(Document.id, Document.family_id, Document.bates_begin)
+        .where(ids_match(Document.id, doc_ids), Document.imaged_from == "email",
+               Document.family_id.is_not(None))
+    )).all() if did not in inline}
+    if legacy:
+        by_family: dict = {}
+        for aid, family, name, file_type, sha, parent in (await db.execute(
+            select(Document.id, Document.family_id, Document.file_name, Document.file_type,
+                   Document.file_hash_sha256, Document.metadata_["Parent"].astext)
+            .where(Document.production_id == ps.production_id,
+                   strings_match(Document.family_id, {f for f, _c in legacy.values()}),
+                   Document.file_hash_sha256.is_not(None))
+        )).all():
+            if is_image_name(name, file_type):
+                by_family.setdefault(family, []).append((aid, sha, parent))
+        for did, (family, control) in legacy.items():
+            own = [(str(aid), sha) for aid, sha, parent in by_family.get(family, [])
+                   if aid != did and (parent is None or parent == control)]
+            if own:
+                legacy_images[did] = own
+
+    outside: list = []   # drawn attachments that aren't members
+    for key in sorted(({aid for _f, drawn, _r in inline.values() for aid in drawn}
+                       | {aid for own in legacy_images.values() for aid, _s in own})
+                      - member_keys):
+        try:
+            outside.append(UUID(key))
+        except ValueError:
+            continue
+    # Tags and redactions of those too: their images show inside members.
+    looked_up = list(doc_ids) + outside
+
     privileged = {r[0] for r in (await db.execute(
         select(DocumentTag.document_id)
         .join(Tag, Tag.id == DocumentTag.tag_id)
-        .where(Tag.is_privilege.is_(True), ids_match(DocumentTag.document_id, doc_ids))
+        .where(Tag.is_privilege.is_(True), ids_match(DocumentTag.document_id, looked_up))
     )).all()}
 
     red_rows = (await db.execute(
         select(Redaction.document_id, func.count(Redaction.id),
                func.max(func.coalesce(Redaction.updated_at, Redaction.created_at)))
-        .where(ids_match(Redaction.document_id, doc_ids))
+        .where(ids_match(Redaction.document_id, looked_up))
         .group_by(Redaction.document_id)
     )).all()
     reds = {r[0]: (r[1], r[2]) for r in red_rows}
+
+    # Legends, as lock stamps them: the document's own designation tags,
+    # else the set's default.
+    tag_designations: dict = {}
+    if inline or legacy_images:
+        for did, tag_id, text in (await db.execute(
+            select(DocumentTag.document_id, Tag.id, Tag.designation)
+            .join(Tag, Tag.id == DocumentTag.tag_id)
+            .where(Tag.designation.is_not(None), ids_match(DocumentTag.document_id, looked_up))
+        )).all():
+            tag_designations.setdefault(did, []).append((tag_id, text))
+    set_legend = getattr(ps, "designation", None) or None
+
+    def own_legend(did) -> str | None:
+        return combine_designations(tag_designations.get(did, [])) or None
+
+    def legend(did) -> str | None:
+        return own_legend(did) or set_legend
+
+    # Attachments a drawing replaces: whether they have more than one page or
+    # text of their own (then they are never left out).
+    replaced_ids: list = []
+    for key in sorted({aid for _f, _d, replaced in inline.values() for aid in replaced}
+                      & member_keys):
+        try:
+            replaced_ids.append(UUID(key))
+        except ValueError:
+            continue
+    substance: dict = {}
+    if replaced_ids:
+        substance = {did: (pages, bool(text_len)) for did, pages, text_len in (await db.execute(
+            select(Document.id, Document.page_count, func.length(Document.text_content))
+            .where(ids_match(Document.id, replaced_ids))
+        )).all()}
+
+    others: dict = {}
+    if outside:
+        for oid, control, override in (await db.execute(
+            select(Document.id, Document.bates_begin, Document.privilege_disposition)
+            .where(ids_match(Document.id, outside))
+        )).all():
+            others[str(oid)] = InlineOther(control, inline_sensitivity(
+                oid in privileged, reds.get(oid, (0, None))[0], override), own_legend(oid))
 
     # Imaging state + family, kept out of doc_rows' fixed tuple.
     info = {r[0]: r[1:] for r in (await db.execute(
@@ -164,6 +504,7 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     )).scalars().all():
         latest.setdefault(d.document_id, d)
 
+    members: dict = {}   # str(id) -> InlineMember
     for did, control, override, image_paths, source_type, source_party in doc_rows:
         count, changed = reds.get(did, (0, None))
         disposition = effective_disposition(
@@ -194,6 +535,14 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
             has_images=bool(image_paths), imaging_status=imaging_status,
             redaction_count=count,
             native_file_types=getattr(ps, "native_file_types", None))
+        imaged_from, drawn, replaced = inline.get(did, (None, (), ()))
+        pages, has_text = substance.get(did, (None, False))
+        members[str(did)] = InlineMember(
+            id=did, control_number=control, disposition=disposition, native=mode,
+            has_images=bool(image_paths), imaged_from=imaged_from, inline_drawn=drawn,
+            sensitive=inline_sensitivity(did in privileged, count, override),
+            inline_replaced=replaced, designation=legend(did), pages=pages,
+            has_text=has_text, own_designation=own_legend(did))
         if mode == "auto":
             out["auto_native"].append({
                 "document_id": str(did), "control_number": control,
@@ -238,6 +587,36 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
                 "document_id": str(did), "control_number": control,
                 "detail": f"received from {source_party or 'another party'} — "
                           "not part of our collection"})
+
+    # Legacy layouts: which images that matter their bodies draw. Nothing is
+    # left out on their account (they record no replacement).
+    check = [did for did, own in legacy_images.items()
+             if str(did) in members
+             and _needs_body_check(members[str(did)], own, members, others)]
+    if check:
+        for did, html in (await db.execute(
+            select(Document.id, Document.email_body_html).where(ids_match(Document.id, check))
+        )).all():
+            hashes = data_image_hashes(html)
+            drawn = tuple(aid for aid, sha in legacy_images[did] if sha in hashes)
+            if drawn:
+                members[str(did)] = replace(members[str(did)], imaged_from="email",
+                                            inline_drawn=drawn, inline_replaced=())
+
+    # What lock will leave out is listed once, as itself: never as needing
+    # pages or as any other conflict, so a logo can't block or clutter lock.
+    left_out = inline_omissions(members, bool(getattr(ps, "omit_inline_attachments", False)))
+    gone = {e["document_id"] for e in left_out}
+    if gone:
+        for key, entries in out.items():
+            if isinstance(entries, list):
+                out[key] = [e for e in entries if e["document_id"] not in gone]
+    out["inline_omitted"] = [
+        {**e, "detail": f"its image is drawn inside {e['parent_control_number']}; "
+                        "left out of the production at lock"}
+        for e in left_out]
+    out["inline_withheld"] = inline_exposures(members, others, gone)
+    out["inline_designation"] = inline_legends(members, others, gone)
 
     out["total"] = sum(len(v) for k, v in out.items()
                        if k != "total" and k not in INFORMATIONAL)
