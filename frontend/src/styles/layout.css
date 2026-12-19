@@ -1866,6 +1866,31 @@ button.filter-chip .remove,
   border-bottom: none;
 }
 
+/* Locked: the email page check, a column of status, results and actions. */
+.pb-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+.pb-stack > .pb-members,
+.pb-stack > .pb-progress-row {
+  align-self: stretch;
+}
+.pb-stack .sf-note,
+.pb-stack .sf-error {
+  margin: 0;
+}
+.pb-progress-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+.pb-progress-row .pb-progress {
+  flex: 1;
+  min-width: 0;
+}
+
 @media (max-width: 560px) {
   .modal-panel.pb-panel {
     width: calc(100vw - var(--space-4));

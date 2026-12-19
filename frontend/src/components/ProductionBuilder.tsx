@@ -8,6 +8,7 @@ import {
   type ValidationConflict, type ValidationReport,
 } from '../api/client';
 import type { Tag } from '../types';
+import EmailPageCheck from './EmailPageCheck';
 import PrivilegeLog from './PrivilegeLog';
 
 interface Props {
@@ -63,7 +64,8 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   const [prefix, setPrefix] = useState('PROD');
   const [padding, setPadding] = useState(6);
   const [startNumber, setStartNumber] = useState(1);
-  const [startHint, setStartHint] = useState('');
+  // Typed here: from then on the continue-from suggestion leaves it alone.
+  const [startEdited, setStartEdited] = useState(false);
   const [sortKey, setSortKey] = useState('control_number');
   const [designation, setDesignation] = useState('');
   // Designation tags made here, until the parent's tag list next reloads.
@@ -96,21 +98,27 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
 
   const currentSetId = set?.id ?? (typeof setId === 'number' ? setId : null);
 
-  // Continue-from-previous: suggest the next number after the last locked set
-  // sharing this prefix, so volumes keep one continuous Bates sequence.
-  useEffect(() => {
-    const ends = existingSets
-      .filter(s => s.status === 'locked' && s.prefix === prefix && s.bates_end)
-      .map(s => parseInt(s.bates_end!.slice(prefix.length), 10))
-      .filter(n => Number.isFinite(n) && n > 0);
-    if (ends.length) {
-      const next = Math.max(...ends) + 1;
-      setStartNumber(next);
-      setStartHint(`continues from ${prefix}${String(Math.max(...ends)).padStart(padding, '0')}`);
-    } else {
-      setStartHint('');
-    }
-  }, [prefix, padding, existingSets]);
+  // Locked sets sharing this prefix, with the numeric part of their range.
+  const lockedRanges = existingSets
+    .filter(s => s.status === 'locked' && s.prefix === prefix && s.bates_end)
+    .map(s => ({
+      set: s,
+      begin: parseInt((s.bates_begin ?? '').slice(prefix.length), 10),
+      end: parseInt(s.bates_end!.slice(prefix.length), 10),
+    }));
+  const lastEnd = Math.max(0, ...lockedRanges.map(r => r.end).filter(n => Number.isFinite(n) && n > 0));
+
+  // Continue-from-previous: until a number is typed, start after the last
+  // locked set sharing this prefix, so volumes keep one continuous Bates
+  // sequence. Derived, not set by an effect: a prefix no locked set uses
+  // starts at 1 again, and a typed number survives prefix and digit edits.
+  const start = startEdited ? startNumber : lastEnd + 1;
+  const startHint = lastEnd && start === lastEnd + 1
+    ? `continues from ${prefix}${String(lastEnd).padStart(padding, '0')}` : '';
+
+  // Only the first number is known before lock; if it falls inside a locked
+  // set's range, those numbers may already have been served.
+  const overlap = lockedRanges.find(r => start >= r.begin && start <= r.end)?.set;
 
   const refresh = useCallback(async (id: number) => {
     const s = await getProductionSet(id);
@@ -152,7 +160,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
 
   const handleCreate = () => run(async () => {
     const s = await createProductionSet(productionId, {
-      name, prefix, padding, start_number: startNumber, sort_key: sortKey,
+      name, prefix, padding, start_number: start, sort_key: sortKey,
       designation: designation || null,
       image_format: imageFormat,
       native_file_types: nativeTypes,
@@ -267,7 +275,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, onClose, showPrivilegeLog]);
 
-  const firstBates = `${prefix}${String(startNumber).padStart(padding, '0')}`;
+  const firstBates = `${prefix}${String(start).padStart(padding, '0')}`;
   // Why "Create draft" is unavailable, said next to it rather than left as a grey bar.
   const createBlocker = !name.trim()
     ? 'Name the set to continue'
@@ -344,9 +352,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                     </div>
                     <div>
                       <label className="input-label" htmlFor="pb-start">Start at</label>
-                      <input id="pb-start" className="input input-sm" type="number" min={1} value={startNumber}
-                        aria-describedby={startHint ? 'pb-start-hint' : undefined}
-                        onChange={e => setStartNumber(Number(e.target.value))} />
+                      <input id="pb-start" className="input input-sm" type="number" min={1} value={start}
+                        aria-describedby={[startHint && 'pb-start-hint', overlap && 'pb-start-overlap'].filter(Boolean).join(' ') || undefined}
+                        onChange={e => { setStartNumber(Number(e.target.value)); setStartEdited(true); }} />
                     </div>
                   </div>
                   <div className="pb-stamp-wrap">
@@ -355,6 +363,12 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   </div>
                 </div>
                 {startHint && <p className="sf-note" id="pb-start-hint">Start number {startHint}.</p>}
+                {overlap && (
+                  <p className="sf-note pb-warn-text" id="pb-start-overlap" role="status">
+                    {firstBates} is already used by “{overlap.name}” ({overlap.bates_begin}–{overlap.bates_end}).
+                    Reuse those numbers only if that set was never served.
+                  </p>
+                )}
               </section>
 
               <section className="sf-section" aria-labelledby="pb-order-title">
@@ -667,6 +681,9 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                 </>
               )}
             </section>
+
+            <EmailPageCheck setId={set.id} name={set.name} prefix={set.prefix}
+              batesBegin={set.bates_begin} onOpenDoc={onOpenDoc} />
 
             <section className="sf-section" aria-labelledby="pb-render-title">
               <div className="sf-head">

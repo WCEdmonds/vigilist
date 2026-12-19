@@ -28,6 +28,7 @@ from app.models import Document, Redaction
 from app.services.email_pages import render_email_pages
 from app.services.ingest_pdf import iter_pdf_pages, upload_page_assets
 from app.services.office_convert import OFFICE_EXTS, SPREADSHEET_EXTS, check_page_count, convert_to_pdf
+from app.services.sql_arrays import strings_match
 from app.services.storage import get_download_bytes
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,27 @@ def build_pages(doc, kind: Kind, attachment_names: list[str], *, ocr_fn
     return image_paths, ocr_paths, len(image_paths), regions
 
 
+async def attachment_names_by_doc(db, docs) -> dict[UUID, list[str]]:
+    """The Attachments: header line of each email with a family: the file
+    names of the rest of its family, in control-number order. One query."""
+    emails = [d for d in docs if d.file_type == "email" and d.family_id]
+    if not emails:
+        return {}
+    by_family: dict[tuple, list] = {}
+    for pid, family, doc_id, name in (await db.execute(
+        select(Document.production_id, Document.family_id, Document.id, Document.file_name)
+        .where(Document.production_id.in_(list({d.production_id for d in emails})),
+               strings_match(Document.family_id, {d.family_id for d in emails}),
+               Document.file_name.is_not(None))
+        .order_by(Document.bates_begin)
+    )).all():
+        if name:
+            by_family.setdefault((pid, family), []).append((doc_id, name))
+    return {d.id: [name for doc_id, name in by_family.get((d.production_id, d.family_id), [])
+                   if doc_id != d.id]
+            for d in emails}
+
+
 async def image_document(db, doc_id: UUID) -> None:
     """Worker entry point. Records failure on the row; raises ImagingRefused
     only for documents that must not be imaged."""
@@ -135,14 +157,7 @@ async def image_document(db, doc_id: UUID) -> None:
         await db.commit()
         raise ImagingRefused(doc.imaging_error)
 
-    names: list[str] = []
-    if kind == "email" and doc.family_id:
-        names = [n for (n,) in (await db.execute(
-            select(Document.file_name)
-            .where(Document.production_id == doc.production_id,
-                   Document.family_id == doc.family_id, Document.id != doc.id)
-            .order_by(Document.bates_begin)
-        )).all() if n]
+    names = (await attachment_names_by_doc(db, [doc])).get(doc.id, []) if kind == "email" else []
 
     # Claim the job: only one worker may move it to running.
     now = datetime.now(timezone.utc)

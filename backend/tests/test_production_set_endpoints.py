@@ -138,6 +138,7 @@ def test_list_sets_with_doc_counts(monkeypatch):
     _patch(monkeypatch)
     s1, s2 = FakePS(set_id=1), FakePS(set_id=2, name="Vol 2", status="locked")
     db = FakeSession(responders=[
+        ("sum(production_set_items.pages)", FakeResult(rows=[])),
         ("FROM production_set_items", FakeResult(rows=[(1, 3)])),
         ("FROM production_sets", FakeResult(items=[s1, s2])),
     ])
@@ -525,6 +526,7 @@ def test_render_trigger_409_while_running(monkeypatch):
 def test_render_trigger_batches_and_fallback(monkeypatch):
     _patch(monkeypatch)
     monkeypatch.setattr(rps.tasks, "is_configured", lambda: False)
+    monkeypatch.setattr(rps, "page_drift", lambda db, items, **kw: asyncio.sleep(0, result=[]))
     ps = FakePS(status="locked")
     items = [FakeItem(uuid4(), item_id=n) for n in range(30)]
     bg = FakeBackgroundTasks()
