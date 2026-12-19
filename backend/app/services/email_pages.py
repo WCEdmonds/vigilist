@@ -189,7 +189,17 @@ def _plain_paragraphs(text: str) -> str:
     """One top-level <p> per line: MuPDF's Story drops the part of a single
     block that doesn't fit on a page when it is nested (in a <div>/<pre>)."""
     out = []
+    blank = False
     for line in (text or "").splitlines():
+        # Table-heavy HTML (newsletters, Microsoft Viva briefings) turns into
+        # hundreds of whitespace-only lines; drawn one paragraph each, a
+        # 5-page email became 23 mostly-empty pages. Keep one blank line per run.
+        if not line.strip():
+            if blank:
+                continue
+            blank = True
+        else:
+            blank = False
         lead = len(line) - len(line.lstrip(" "))
         out.append(f'<p style="margin:0">{"&nbsp;" * lead}{html_lib.escape(_breakable(line.lstrip(" "))) or "&nbsp;"}</p>')
     return "".join(out)
@@ -268,7 +278,15 @@ def _tokens(text: str) -> Counter:
 # looks blank. Checked on the rendered pixels: the spread between the darkest
 # and lightest grey in each word's box. Ink on paper is ~255; antialiased
 # 8pt black text at this resolution still spans >150.
-MIN_WORD_CONTRAST = 60
+#
+# Only near-invisible words count: a real production showed that faint but
+# legible text (light-grey signatures, the antialiased underscores of an
+# Outlook separator line) sits at 30-60, and treating it as hidden sent whole
+# emails to the plain-text layout for nothing. Words with no letter or digit,
+# and text under MIN_WORD_HEIGHT_PT (tracking codes such as "[!OC([1033])!]"
+# that are invisible in the original email too), are not judged.
+MIN_WORD_CONTRAST = 30
+MIN_WORD_HEIGHT_PT = 4
 _CONTRAST_DPI = 96
 
 
@@ -283,7 +301,7 @@ def _invisible_words(pdf: bytes) -> int:
         pix = page.get_pixmap(dpi=_CONTRAST_DPI, colorspace=fitz.csGRAY, alpha=False)
         grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
         for x0, y0, x1, y1, word, *_ in words:
-            if not re.search(r"\w", word):
+            if not re.search(r"[^\W_]", word) or (y1 - y0) < MIN_WORD_HEIGHT_PT:
                 continue
             box = grey[max(0, int(y0 * scale)):int(y1 * scale) + 1,
                        max(0, int(x0 * scale)):int(x1 * scale) + 1]

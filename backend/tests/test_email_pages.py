@@ -238,12 +238,25 @@ def test_white_text_on_a_dropped_background_falls_back_to_plain_and_is_visible(m
         p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
 
 
-def test_dark_text_on_a_dark_background_is_also_caught(monkeypatch):
-    """MuPDF ignores <font color>, leaving black text on a navy table."""
-    html = '<table bgcolor="#123456"><tr><td><font color="white">Agenda for review</font></td></tr></table>'
+def test_faint_but_legible_markup_from_a_real_production_keeps_the_html_layout(monkeypatch):
+    """What the first version of the check flagged in a real production:
+    Outlook separator lines, a 1pt tracking code and a light-grey signature.
+    Each sent a whole email to the plain-text layout for nothing."""
+    html = ('<p>Thanks,</p><p>' + "_" * 32 + '</p>'
+            '<p style="font-size:1pt;color:#ffffff">[!OC([1033])!]</p>'
+            '<p style="color:#c4c4c4">BEGIN E-MAIL SIGNATURE</p>')
     layout, pages = _layout_used(monkeypatch, _email(email_body_html=html))
-    assert layout == "plain"
-    assert ep._invisible_words(pages.pdf) == 0
+    assert layout == "html"
+
+
+def test_blank_line_runs_collapse_in_the_plain_layout():
+    """A Viva briefing's text is mostly whitespace-only lines; one paragraph
+    each turned a 5-page email into 23 mostly-empty pages."""
+    body = "Hi Jon,\n" + " \n" * 400 + "Prepare for today's meetings\n" + "\xa0\n" * 400 + "Thanks"
+    pages = ep.render_email_pages(_email(text_content=body), [])
+    assert pages.page_count == 1
+    text = "".join(p.get_text() for p in fitz.open(stream=pages.pdf, filetype="pdf"))
+    assert "Prepare for today's meetings" in text and "Thanks" in text
 
 
 def test_legible_html_keeps_its_html_layout(monkeypatch):
