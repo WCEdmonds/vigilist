@@ -243,6 +243,7 @@ async def main(set_id: int) -> int:
     print(f"bulk-tag-by-search events in matter: {len(bq)} "
           f"(Not Responsive: {sum(1 for a in bq if (a.details or {}).get('tag_id') in nr_ids)})")
     n = 0
+    totals = Counter()
     for a in bq:
         d = a.details or {}
         t = by_id.get(d.get("tag_id"))
@@ -301,6 +302,16 @@ async def main(set_id: int) -> int:
             fams = Counter(docs[x].family_id for x in via if x in docs)
             print(f"     pulled-in docs by family kind: {fmt(Counter(fam_kind(x) for x in via))}; "
                   f"families: {len(fams)}; largest: {max(fams.values(), default=0)}")
+            roles = Counter("parent (family root)" if x in docs and docs[x].bates_begin == docs[x].family_id
+                            else "attachment" for x in via)
+            direct_roles = Counter("parent (family root)" if x in docs and docs[x].bates_begin == docs[x].family_id
+                                   else "attachment" for x in direct if x in docs and docs[x].family_id
+                                   and fam_size[docs[x].family_id] > 1)
+            totals["via_parent"] += roles["parent (family root)"]
+            totals["via_attachment"] += roles["attachment"]
+            if not (c.get("date_from") or c.get("date_to")):
+                totals["kw_via_parent"] += roles["parent (family root)"]
+            print(f"     pulled-in by role: {fmt(roles)}; family members that matched directly: {fmt(direct_roles)}")
             if c.get("date_from") or c.get("date_to"):
                 # Would the pulled-in doc have matched the date bounds on its own?
                 async with async_session() as db:
@@ -316,6 +327,10 @@ async def main(set_id: int) -> int:
                 print(f"     pulled-in docs by own date vs the search's date bounds: "
                       f"inside={len(own)}, outside={len(via) - len(own) - len(undated)}, "
                       f"undated={len(undated)}")
+
+    print("pulled-in totals: " + fmt(totals))
+    # parent emails now Not Responsive whose own text did not match any NR search
+    # but whose attachment did are the ones worth a second look.
 
     # ── AI review ──
     print(f"AI review projects: {len(projects)}; results by AI call: "
