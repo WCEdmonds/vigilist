@@ -34,7 +34,7 @@ from typing import NamedTuple
 import fitz
 import numpy as np
 
-from app.services.email_images import Attachment, ImagePlan, data_image_hashes, shows_alt
+from app.services.email_images import Attachment, ImagePlan, data_image_hashes
 
 HEADER_FIELDS = ("from", "to", "cc", "bcc", "date", "subject", "attachments")
 MAX_IMAGED_PAGES = 500
@@ -106,6 +106,14 @@ class EmailPages(NamedTuple):
     # Of those, the ones drawn as a whole (small single-frame images at about
     # the size the email gives them): not on the Attachments: line.
     replaced: tuple[str, ...] = ()
+
+
+def _first(attrs) -> dict[str, str]:
+    """The attributes by name, the first of a name kept, as a browser does."""
+    out: dict[str, str] = {}
+    for k, v in attrs:
+        out.setdefault(k.lower(), v or "")
+    return out
 
 
 def _local(tag: str) -> str:
@@ -184,13 +192,9 @@ class _Sanitizer(HTMLParser):
         # <svg:image>) as its unprefixed self: all go through the plan, so
         # every image drawn is sized, checked and recorded.
         if local in ("img", "image") and self.images is not None:
-            plain = {k.lower(): v or "" for k, v in attrs}
-            markup = self.images.img(plain, self.tables > 0)
+            markup = self.images.img(_first(attrs), self.tables > 0)
             if markup:
                 self.out.append(markup)
-            elif shows_alt(plain):
-                # Not drawn: the viewer shows its alt text in its place.
-                self.out.append(f" {html_lib.escape(plain['alt'].strip(), quote=False)} ")
             return
         if tag == "table":
             self.tables += 1
@@ -217,7 +221,7 @@ class _Sanitizer(HTMLParser):
         self.out.append(f"<{tag}{''.join(kept)}>")
 
     def _input_text(self, attrs):
-        a = {k.lower(): v or "" for k, v in attrs}
+        a = _first(attrs)
         if a.get("type", "").strip().lower() not in _INPUT_TEXT or "hidden" in a:
             return
         shown = a.get("value", "").strip() or a.get("placeholder", "").strip()
@@ -238,10 +242,12 @@ class _Sanitizer(HTMLParser):
                     self.out.append(" ")
                 self._release(tag)
                 return
-            if not self._in_svg() or tag in _NO_END or _local(tag) in _SVG_NAMES:
+            # In an <svg>, <video> or <audio> left open, the end tag of an
+            # element around it closes it too (and </br> ends an <svg>).
+            if not (self.held[0] in ("video", "audio") and tag not in _NO_END
+                    or self._in_svg() and (tag == "br" or tag not in _NO_END
+                                           and _local(tag) not in _SVG_NAMES)):
                 return  # an end tag of nothing open changes nothing
-            # In an <svg> left open, the end tag of an element around it
-            # closes it too: what follows shows.
             if self._svg_text_shows():
                 self.out.append(" ")
             self._release_all()
@@ -417,10 +423,11 @@ def _plain_body(doc) -> str:
 
 _BLOCKS = {"p", "div", "br", "tr", "li", "table", "h1", "h2", "h3", "h4", "h5", "h6",
            "blockquote", "pre", "hr", "ul", "ol",
-           # Cells and other blocks the layout sets apart too.
-           "td", "th", "caption", "dl", "dt", "dd", "section", "article", "header", "footer",
-           "nav", "aside", "main", "figure", "figcaption", "address", "fieldset", "legend",
-           "details", "summary", "center"}
+           # Other blocks the layout (MuPDF's Story) sets apart too.
+           "caption", "dl", "dt", "dd", "section", "article", "header", "footer", "nav",
+           "aside", "main", "figure", "figcaption", "address", "fieldset", "legend"}
+# Cells: apart only inside a table (a stray one is laid out inline).
+_CELLS = {"td", "th"}
 
 
 NEWLINE = chr(10)
@@ -432,14 +439,19 @@ class _TextOf(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self.tables = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag in _BLOCKS:
+        if tag == "table":
+            self.tables += 1
+        if tag in _BLOCKS or (tag in _CELLS and self.tables):
             self.parts.append(NEWLINE)
 
     def handle_endtag(self, tag):
-        if tag in _BLOCKS:
+        if tag in _BLOCKS or (tag in _CELLS and self.tables):
             self.parts.append(NEWLINE)
+        if tag == "table":
+            self.tables = max(0, self.tables - 1)
 
     def handle_data(self, data):
         self.parts.append(data)

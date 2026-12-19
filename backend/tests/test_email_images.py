@@ -635,8 +635,10 @@ def test_an_svg_still_draws_no_image():
      ["Loose words", "More", "Body"]),
     ("<table><tr><td><svg width=10 height=10><circle r=4></td><td>Next cell</td></tr></table>",
      ["Next cell"]),
-    ('<p>Before <img src="cid:image001.png@x" alt="Logo India" width=133 height=67> After</p>',
-     ["Logo India"]),
+    ('<p>Alpha</p><svg width=10 height=10><g></g></br>Settlement text</svg><p>Bye</p>',
+     ["Settlement text", "Bye"]),
+    ("<div><video>fallback</div>Text after the video", ["Text after the video"]),
+    ('<input type=text value="Approved by counsel" value="">', ["Approved by counsel"]),
     ('<svg><text><tspan x="0">Revenue</tspan><tspan x="0" dy="20">Total</tspan></text></svg>',
      ["Revenue", "Total"]),
 ])
@@ -648,10 +650,28 @@ def test_the_page_shows_what_the_viewer_shows_apart(html, words):
     assert "Secret" not in text and "RevenueTotal" not in text and "Q11200" not in text
 
 
-@pytest.mark.parametrize("img", ['<img src="cid:x" alt="Spacer" width=1 height=1>',
-                                 '<img src="cid:x" alt="Hidden" style="display:none">'])
-def test_no_alt_text_where_a_browser_shows_none(img):
-    assert ep.sanitize_body_html(f"<p>{img}</p>", ei.ImagePlan([])) == "<p></p>"
+@pytest.mark.parametrize("wrap", ['<td style="font-size:0px">{}</td>',
+                                  '<td style="color:#ffffff">{}</td>',
+                                  "<center>{}</center>", "<details><summary>{}</summary></details>"])
+def test_a_template_keeps_its_layout_and_inline_images(wrap):
+    """An undrawn image adds no text (its alt may not show: font-size 0,
+    white on a dropped background), and blocks MuPDF lays out inline are
+    not split by the word check: the HTML layout, and the logo drawn in
+    it, stay."""
+    logo = _png(32, 32, label=None)
+    cell = wrap.format('<img src="https://example.invalid/x.png" alt="Example Bank">')
+    html = (f'<table><tr>{cell}</tr></table><p>Alpha {wrap.format("Beta")} Gamma</p>'
+            f'<p>Hello <img src="cid:logo.png@x"> there</p>')
+    pages = ep.render_email_pages(_email(html), [_att("k", "logo.png", logo)], lambda key: logo)
+    assert pages.drawn == ("k",) and pages.replaced == ("k",)
+
+
+def test_a_huge_length_is_no_length_and_quick():
+    import time
+    start = time.monotonic()
+    assert ei._length_pt("1" * 40000 + "x") is None
+    assert ei._length_pt("12.5pt") == 12.5 and ei._length_pt(".5in") == 36
+    assert time.monotonic() - start < 0.5
 
 
 @pytest.mark.parametrize("html", [

@@ -83,7 +83,7 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
 _PREFIX = {"png": "data:image/png;base64,", "jpeg": "data:image/jpeg;base64,",
            "gif": "data:image/gif;base64,"}
 _UNITS = {"pt": 1.0, "px": PT_PER_PX, "in": 72.0, "cm": 72 / 2.54, "mm": 72 / 25.4, "pc": 12.0}
-_LENGTH = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(pt|px|in|cm|mm|pc)?\s*$", re.I)
+_LENGTH = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*(pt|px|in|cm|mm|pc)?\s*$", re.I)
 # Modes whose pixels convert to 8-bit colour without loss.
 _EXACT_MODES = frozenset({"1", "L", "LA", "P", "PA", "RGB", "RGBA", "RGBX", "CMYK", "YCbCr"})
 _DATA_URI = re.compile(r"\s*data:([^,]*?),(.*)$", re.S | re.I)
@@ -271,7 +271,9 @@ def decode_data_uri(src: str) -> bytes | None:
 
 
 def _length_pt(value: str | None) -> float | None:
-    m = _LENGTH.match(value or "")
+    if not value or len(value) > 64:
+        return None  # no length is that long
+    m = _LENGTH.match(value)
     if not m:
         return None
     v = float(m.group(1)) * _UNITS[(m.group(2) or "px").lower()]
@@ -323,15 +325,6 @@ def _hidden(attrs: dict[str, str]) -> bool:
     css = _style(attrs.get("style"))
     return ("hidden" in attrs or css.get("display", "").startswith("none")
             or css.get("visibility", "").startswith("hidden"))
-
-
-def shows_alt(attrs: dict[str, str]) -> bool:
-    """Whether a browser shows this <img>'s alt text in its place when it
-    can't draw it: it has some, isn't hidden, and isn't a spacer."""
-    if not (attrs.get("alt") or "").strip() or _hidden(attrs):
-        return False
-    sides = (_length_pt(attrs.get("width")), _length_pt(attrs.get("height")))
-    return not any(n is not None and n < 2 for n in sides)
 
 
 def _size_pt(attrs: dict[str, str], img: _Loaded, in_table: bool) -> tuple[float, float, float]:
