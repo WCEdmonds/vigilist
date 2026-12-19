@@ -7,11 +7,7 @@ Dispositions are derived live so validation works on draft sets.
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
 import os
-import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -29,7 +25,7 @@ from app.models import (
     Tag,
 )
 from app.services.designations import combine_designations
-from app.services.email_images import is_image_name
+from app.services.email_images import data_image_hashes
 from app.services.sql_arrays import ids_match, strings_match
 from app.services.families import is_attachment
 from app.services.imaging import STALE_IMAGING, imaging_kind, native_first
@@ -309,21 +305,7 @@ def inline_legends(members: dict, others: dict, left_out: set) -> list[dict]:
     return out
 
 
-_DATA_IMAGE = re.compile(r"data:image/[a-z0-9.+-]+;base64,([a-z0-9+/=\s]+)", re.I)
-
-
-def data_image_hashes(html: str | None) -> set[str]:
-    """sha256 of every base64 data: image in an email body: what an email
-    laid out before inline images were recorded may draw (that layout kept
-    every data: image and dropped every other URL)."""
-    out = set()
-    for m in _DATA_IMAGE.finditer(html or ""):
-        try:
-            data = base64.b64decode(re.sub(r"\s", "", m.group(1)))
-        except (binascii.Error, ValueError):
-            continue
-        out.add(hashlib.sha256(data).hexdigest())
-    return out
+_BODY_BATCH = 50
 
 
 def _needs_body_check(p: InlineMember, images: list, members: dict, others: dict) -> bool:
@@ -366,9 +348,10 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     member_keys = {str(d) for d in doc_ids}
 
     # Emails laid out before inline images were recorded (inline_drawn never
-    # set): that layout drew every data: image in the body. Their own image
-    # attachments, by hash, may be drawn there (checked below, reading the
-    # body only of an email where one would matter).
+    # set): that layout drew every data: image in the body, whatever its
+    # attachment is called. Their own attachments, by hash, may be drawn
+    # there (checked below, reading the body only of an email where one
+    # would matter).
     legacy_images: dict = {}   # email id -> [(str attachment id, sha256)]
     legacy = {did: (family, control) for did, family, control in (await db.execute(
         select(Document.id, Document.family_id, Document.bates_begin)
@@ -376,19 +359,26 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
                Document.family_id.is_not(None))
     )).all() if did not in inline}
     if legacy:
-        by_family: dict = {}
-        for aid, family, name, file_type, sha, parent in (await db.execute(
-            select(Document.id, Document.family_id, Document.file_name, Document.file_type,
-                   Document.file_hash_sha256, Document.metadata_["Parent"].astext)
+        # By (family, Parent): an email's own are those naming it, or none.
+        # Never the family's root, or an email naming none: the emails a zip
+        # holds share its family with no Parent, and are never an image. (One
+        # naming its email may be: ingest calls any part named *.eml an email.)
+        by_owner: dict = {}
+        for aid, family, sha, parent, file_type, control in (await db.execute(
+            select(Document.id, Document.family_id, Document.file_hash_sha256,
+                   Document.metadata_["Parent"].astext, Document.file_type,
+                   Document.bates_begin)
             .where(Document.production_id == ps.production_id,
                    strings_match(Document.family_id, {f for f, _c in legacy.values()}),
                    Document.file_hash_sha256.is_not(None))
         )).all():
-            if is_image_name(name, file_type):
-                by_family.setdefault(family, []).append((aid, sha, parent))
+            if control == family or (parent is None and file_type == "email"):
+                continue
+            by_owner.setdefault((family, parent), []).append((aid, sha))
         for did, (family, control) in legacy.items():
-            own = [(str(aid), sha) for aid, sha, parent in by_family.get(family, [])
-                   if aid != did and (parent is None or parent == control)]
+            own = [(str(aid), sha)
+                   for aid, sha in by_owner.get((family, control), []) + by_owner.get((family, None), [])
+                   if aid != did]
             if own:
                 legacy_images[did] = own
 
@@ -593,12 +583,14 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     check = [did for did, own in legacy_images.items()
              if str(did) in members
              and _needs_body_check(members[str(did)], own, members, others)]
-    if check:
+    # A batch of bodies at a time: each can carry megabytes of images.
+    for i in range(0, len(check), _BODY_BATCH):
         for did, html in (await db.execute(
-            select(Document.id, Document.email_body_html).where(ids_match(Document.id, check))
+            select(Document.id, Document.email_body_html)
+            .where(ids_match(Document.id, check[i:i + _BODY_BATCH]))
         )).all():
             hashes = data_image_hashes(html)
-            drawn = tuple(aid for aid, sha in legacy_images[did] if sha in hashes)
+            drawn = tuple(aid for aid, sha in legacy_images[did] if (sha or "").lower() in hashes)
             if drawn:
                 members[str(did)] = replace(members[str(did)], imaged_from="email",
                                             inline_drawn=drawn, inline_replaced=())

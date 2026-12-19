@@ -49,13 +49,16 @@ import binascii
 import hashlib
 import io
 import logging
+import math
 import os
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
+from html.parser import HTMLParser
 from typing import NamedTuple
 
 import fitz
+import numpy as np
 
 from app.services.extractors import TINY_IMAGE_BYTES, TINY_IMAGE_SIDE_PX
 
@@ -80,7 +83,9 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
 _PREFIX = {"png": "data:image/png;base64,", "jpeg": "data:image/jpeg;base64,",
            "gif": "data:image/gif;base64,"}
 _UNITS = {"pt": 1.0, "px": PT_PER_PX, "in": 72.0, "cm": 72 / 2.54, "mm": 72 / 25.4, "pc": 12.0}
-_LENGTH = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(pt|px|in|cm|mm|pc)?\s*$", re.I)
+_LENGTH = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*(pt|px|in|cm|mm|pc)?\s*$", re.I)
+# Modes whose pixels convert to 8-bit colour without loss.
+_EXACT_MODES = frozenset({"1", "L", "LA", "P", "PA", "RGB", "RGBA", "RGBX", "CMYK", "YCbCr"})
 _DATA_URI = re.compile(r"\s*data:([^,]*?),(.*)$", re.S | re.I)
 
 
@@ -122,6 +127,57 @@ def _sniff(data: bytes) -> str | None:
     return None
 
 
+def eight_bit(frame):
+    """16-bit grey (I;16, or I holding more than 8 bits) scaled to 8 bits,
+    as MuPDF draws it: a plain conversion clips everything above 255 to
+    white, so a 16-bit scan came out a blank page. Any other frame as is."""
+    from PIL import Image
+
+    if not (frame.mode.startswith("I;16") or frame.mode == "I"):
+        return frame
+    try:
+        arr = np.asarray(frame)
+        if frame.mode == "I" and arr.size and int(arr.max()) <= 255:
+            return frame
+        return Image.fromarray(np.clip(arr.astype(np.int64) >> 8, 0, 255).astype(np.uint8), "L")
+    except Exception:
+        return frame
+
+
+def produced_transparency(frame):
+    """(RGBA frame, alpha) as the image is produced on its own
+    (imaging.on_white lays it on white), or None where it is produced
+    opaque: no transparency, an alpha channel nowhere opaque (BMPs that
+    declare one and leave it at zero) or a palette Pillow cannot apply."""
+    if frame.mode in ("RGBA", "LA", "PA") or (
+            frame.mode in ("P", "L", "RGB") and "transparency" in frame.info):
+        try:
+            rgba = frame.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            if alpha.getextrema()[1] > 0:
+                return rgba, alpha
+        except Exception:
+            pass
+    return None
+
+
+def _hides_the_same(pix, produced) -> bool:
+    """Whether Story, drawing pix, hides exactly what the image produced on
+    its own hides (produced: its alpha as an array, None for opaque).
+    MuPDF and Pillow read some transparency differently (1-bit, 2- or 4-bit
+    grey and 16-bit PNG tRNS; alpha nowhere opaque): a drawing hiding
+    anything the image's own page shows can't stand in for it."""
+    if not pix.alpha:
+        return True  # drawn opaque: nothing hidden
+    drawn = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+        pix.height, pix.width, pix.n)[:, :, -1]
+    if produced is None:
+        return bool(drawn.min() == 255)
+    # At least as opaque everywhere (MuPDF fills a GIF frame's uncovered
+    # canvas opaque, Pillow transparent: the drawing shows more there).
+    return drawn.shape == produced.shape and bool(np.all(drawn >= produced))
+
+
 def load_image(data: bytes | None) -> _Loaded | None:
     """The image as bytes Story can draw (PNG, JPEG or GIF, at most
     MAX_SIDE_PX on its long side), or None if it can't be drawn."""
@@ -136,14 +192,23 @@ def load_image(data: bytes | None) -> _Loaded | None:
                 return None
             frames = max(1, int(getattr(im, "n_frames", 1) or 1))
             # extractors.should_ocr_image's rule: such an image has no text.
-            tiny = len(data) < TINY_IMAGE_BYTES or min(w, h) < TINY_IMAGE_SIDE_PX
+            # Only in a mode drawn as is: converting 16-bit or float pixels
+            # clips them, so the drawing can't stand in for the image.
+            tiny = ((len(data) < TINY_IMAGE_BYTES or min(w, h) < TINY_IMAGE_SIDE_PX)
+                    and im.mode in _EXACT_MODES)
+            produced = None
+            if tiny:
+                found = produced_transparency(im)
+                produced = np.asarray(found[1]) if found else None
             reduced = max(w, h) > MAX_SIDE_PX
             kind = _sniff(data)
             if kind is None or reduced:
                 im.seek(0)
                 if kind == "jpeg":
                     im.draft("RGB", (MAX_SIDE_PX, MAX_SIDE_PX))
-                frame = im.convert("RGBA") if im.mode not in ("RGB", "RGBA", "L", "LA", "CMYK") else im.copy()
+                src = eight_bit(im)
+                frame = (src.convert("RGBA") if src.mode not in ("RGB", "RGBA", "L", "LA", "CMYK")
+                         else src.copy())
                 frame.thumbnail((MAX_SIDE_PX, MAX_SIDE_PX))
                 buf = io.BytesIO()
                 if kind == "jpeg":
@@ -156,6 +221,7 @@ def load_image(data: bytes | None) -> _Loaded | None:
         return None
     try:
         pix = fitz.Pixmap(data)  # Story's own decoder
+        tiny = tiny and _hides_the_same(pix, produced)
         if pix.alpha:
             pix = fitz.Pixmap(pix, 0)  # the PDF keeps alpha apart: digest the colour
         return _Loaded(data, kind, pix.width, pix.height, pix.digest, frames, tiny, reduced,
@@ -205,8 +271,45 @@ def decode_data_uri(src: str) -> bytes | None:
 
 
 def _length_pt(value: str | None) -> float | None:
-    m = _LENGTH.match(value or "")
-    return float(m.group(1)) * _UNITS[(m.group(2) or "px").lower()] if m else None
+    if not value or len(value) > 64:
+        return None  # no length is that long
+    m = _LENGTH.match(value)
+    if not m:
+        return None
+    v = float(m.group(1)) * _UNITS[(m.group(2) or "px").lower()]
+    return v if math.isfinite(v) else None
+
+
+class _DataImages(HTMLParser):
+    """Every data: URL in an attribute, read as a browser or MuPDF would
+    (entities resolved, quoted or not)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        for _name, value in attrs:
+            if value and value.strip().lower().startswith("data:"):
+                self.found.append(value)
+
+    handle_startendtag = handle_starttag
+
+
+def data_image_hashes(html: str | None) -> frozenset[str]:
+    """sha256 of every data: URL's bytes in an email body."""
+    parser = _DataImages()
+    try:
+        parser.feed(html or "")
+        parser.close()
+    except Exception as e:  # HTMLParser is lenient; never fail validation on it
+        logger.warning("Reading data: images failed: %s", e)
+    out = set()
+    for value in parser.found:
+        data = decode_data_uri(value)
+        if data:
+            out.add(hashlib.sha256(data).hexdigest())
+    return frozenset(out)
 
 
 def _style(style: str | None) -> dict[str, str]:
@@ -269,7 +372,8 @@ class ImagePlan:
     def __init__(self, attachments: Sequence[Attachment],
                  load: Callable[[str], bytes | None] | None = None,
                  exclude: frozenset[str] = frozenset(), keyed: bool = True,
-                 cache: dict | None = None, cid: bool = True):
+                 cache: dict | None = None, cid: bool = True,
+                 body_hashes: frozenset[str] = frozenset()):
         self.attachments = [a for a in attachments
                             if isinstance(a, Attachment) and a.key and (a.is_image or a.own)]
         self.load = load
@@ -281,14 +385,22 @@ class ImagePlan:
         self.cid = cid
         self.used_cid = False  # some image was read through a cid:
         self.cache = {} if cache is None else cache
+        # sha256 of the body's data: images: an attachment among them was
+        # resolved by ingest, so a cid: naming its file is a stale one (a
+        # quoted reply's image, not in this message).
+        self.body_hashes = frozenset(h.lower() for h in body_hashes)
         self.placed: list[Placed] = []
+        # Attachments with the same bytes as one drawn (the image shows
+        # their content too): drawn, never replaced.
+        self.also_drawn: set[str] = set()
 
     def reset(self) -> None:
         self.placed = []
+        self.also_drawn = set()
 
     def keys(self) -> frozenset[str]:
         """The attachments whose images are drawn."""
-        return frozenset(p.key for p in self.placed if p.key)
+        return frozenset(p.key for p in self.placed if p.key) | self.also_drawn
 
     def replaced(self) -> frozenset[str]:
         """The drawn attachments the drawing stands in for (logos, icons)."""
@@ -299,14 +411,16 @@ class ImagePlan:
         local = cid.split("@", 1)[0].lower()
         hits = [a for a in self.attachments
                 if a.is_image and a.name.lower() in (local, cid.lower())]
-        return hits[0] if len(hits) == 1 else None
+        if len(hits) != 1 or (hits[0].sha256 or "").lower() in self.body_hashes:
+            return None
+        return hits[0]
 
     def _by_hash(self, data: bytes) -> Attachment | None:
         """The attachment with these bytes; with several (one logo attached
         twice), the first not yet drawn, so each image claims its own."""
         digest = hashlib.sha256(data).hexdigest()
         hits = [a for a in self.attachments if (a.sha256 or "").lower() == digest]
-        drawn = self.keys()
+        drawn = frozenset(p.key for p in self.placed if p.key)
         return next((a for a in hits if a.key not in drawn), hits[0] if hits else None)
 
     def _attachment_image(self, att: Attachment, data: bytes | None = None) -> _Loaded | None:
@@ -349,11 +463,15 @@ class ImagePlan:
         if att is not None and (not self.keyed or att.key in self.exclude):
             return None
         w, h, _scale = _size_pt(attrs, img, in_table)
-        if w < MIN_PT or h < MIN_PT:
+        if not (math.isfinite(w) and math.isfinite(h)) or w < MIN_PT or h < MIN_PT:
             return None
         if att is None:
             self.placed.append(Placed(None, frozenset()))
         else:
+            if att.sha256:
+                self.also_drawn |= {a.key for a in self.attachments
+                                    if a.key != att.key and a.key not in self.exclude
+                                    and (a.sha256 or "").lower() == att.sha256.lower()}
             self.used_cid = self.used_cid or src.lower().startswith("cid:")
             self.placed.append(Placed(
                 att.key, self._digests(att, img),
@@ -366,11 +484,14 @@ class ImagePlan:
     def off_page(self, pdf: bytes) -> frozenset[str]:
         return self.check(pdf)[0]
 
-    def check(self, pdf: bytes) -> tuple[frozenset[str], frozenset[str]]:
+    def check(self, pdf: bytes, clip: fitz.Rect | None = None
+              ) -> tuple[frozenset[str], frozenset[str]]:
         """Read the laid-out PDF. (off, low): attachments whose image it does
         not draw as often as planned or draws (partly) off the page; and,
         among those planned to replace their attachment, those it draws
-        below MIN_REPLACING_SCALE of their own pixels at PAGE_DPI anywhere."""
+        anywhere below MIN_REPLACING_SCALE of their own pixels at PAGE_DPI,
+        or not wholly inside clip (the rect the layout is drawn in, which
+        hides what runs past it; default: the page)."""
         want = Counter(p.digests for p in self.placed if p.key)
         if not want:
             return frozenset(), frozenset()
@@ -378,13 +499,14 @@ class ImagePlan:
         for page in fitz.open(stream=pdf, filetype="pdf"):
             box = page.rect + (-ON_PAGE_TOLERANCE_PT, -ON_PAGE_TOLERANCE_PT,
                                ON_PAGE_TOLERANCE_PT, ON_PAGE_TOLERANCE_PT)
+            shown = fitz.Rect(clip if clip is not None else page.rect) + (-0.5, -0.5, 0.5, 0.5)
             for info in page.get_image_info(hashes=True):
                 rect = fitz.Rect(info["bbox"])
-                found.setdefault(info["digest"], []).append((rect in box, rect))
+                found.setdefault(info["digest"], []).append((rect in box, rect, rect in shown))
         bad, low = set(), set()
         for digests, n in want.items():
             hits = [hit for d in digests for hit in found.get(d, [])]
-            if len(hits) < n or not all(on for on, _r in hits):
+            if len(hits) < n or not all(on for on, _r, _s in hits):
                 bad.add(digests)
                 continue
             native = next((p.native for p in self.placed if p.digests == digests and p.key), (0, 0))
@@ -392,8 +514,8 @@ class ImagePlan:
                                                if p.key and p.digests == digests):
                 px = PAGE_DPI / 72  # page pixels per point
                 share = min(min(r.width * px / native[0], r.height * px / native[1])
-                            for _on, r in hits)
-                if share < MIN_REPLACING_SCALE:
+                            for _on, r, _s in hits)
+                if share < MIN_REPLACING_SCALE or not all(s for _on, _r, s in hits):
                     low.add(digests)
         off = frozenset(p.key for p in self.placed if p.key and p.digests in bad)
         return off, frozenset(p.key for p in self.placed

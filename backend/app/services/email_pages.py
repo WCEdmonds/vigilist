@@ -34,7 +34,7 @@ from typing import NamedTuple
 import fitz
 import numpy as np
 
-from app.services.email_images import Attachment, ImagePlan
+from app.services.email_images import Attachment, ImagePlan, data_image_hashes
 
 HEADER_FIELDS = ("from", "to", "cc", "bcc", "date", "subject", "attachments")
 MAX_IMAGED_PAGES = 500
@@ -46,13 +46,53 @@ _MARGIN = 54  # points: 0.75 in
 _WHERE = _PAGE + (_MARGIN, _MARGIN, -_MARGIN, -_MARGIN)
 logger = logging.getLogger(__name__)
 
-# Elements dropped with everything inside them.
-_DROP = {"script", "style", "iframe", "object", "embed", "form", "head", "title",
-         "noscript", "template", "svg", "video", "audio"}
-# Elements dropped on their own (void or harmless wrappers).
-_SKIP = {"link", "meta", "base", "input", "button", "select", "textarea"}
+# The reviewer's viewer lays the body inside its own <body> (EmailViewer's
+# srcdoc: no scripts, no frames or media, only data: images), so the layout
+# shows what a browser shows there, and never less.
+# Elements dropped with everything inside them: what that viewer doesn't show.
+_DROP = {"script", "style", "iframe", "title", "template", "svg", "video", "audio"}
+# Elements dropped on their own, what is inside them kept: void ones, and
+# wrappers whose content a browser shows (a <head> inside a <body> is
+# ignored, a form's text, <noscript> with scripts off, an <object>'s fallback
+# once its data is refused).
+_SKIP = {"link", "meta", "base", "input", "button", "select", "textarea", "option",
+         "head", "form", "noscript", "object", "embed", "param"}
+# Form controls: what they show is set apart from the text around them.
+_CONTROLS = {"button", "select", "textarea", "option"}
+# <input> types showing their value (or placeholder) as text.
+_INPUT_TEXT = {"", "text", "search", "email", "url", "tel", "number", "date", "datetime-local",
+               "month", "week", "time", "submit", "reset", "button"}
+# Start tags that end an unclosed <svg> in a browser (HTML's breakout from
+# foreign content): what follows them shows. So does the end tag of an
+# element open around it.
+_SVG_BREAKOUT = {"b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl",
+                 "dt", "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i",
+                 "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s",
+                 "small", "span", "strike", "strong", "sub", "sup", "table", "tt", "u", "ul",
+                 "var"}
+# Inside an <svg>: where HTML stays HTML (no breakout), and where text shows.
+_SVG_HTML = {"foreignobject", "desc", "title"}
+_SVG_TEXT = {"text", "tspan", "textpath", "foreignobject"}
+_SVG_QUIET = {"style", "script", "title", "desc"}
+# SVG's own elements: a stray end tag of one closes nothing around the <svg>.
+_SVG_NAMES = {"altglyph", "altglyphdef", "altglyphitem", "animate", "animatecolor",
+              "animatemotion", "animatetransform", "circle", "clippath", "color-profile",
+              "cursor", "defs", "desc", "discard", "ellipse", "feblend", "fecolormatrix",
+              "fecomponenttransfer", "fecomposite", "feconvolvematrix", "fediffuselighting",
+              "fedisplacementmap", "fedistantlight", "fedropshadow", "feflood", "fefunca",
+              "fefuncb", "fefuncg", "fefuncr", "fegaussianblur", "feimage", "femerge",
+              "femergenode", "femorphology", "feoffset", "fepointlight", "fespecularlighting",
+              "fespotlight", "fetile", "feturbulence", "filter", "font-face", "foreignobject",
+              "g", "glyph", "glyphref", "hatch", "hatchpath", "hkern", "image", "line",
+              "lineargradient", "marker", "mask", "mesh", "meshgradient", "meshpatch", "meshrow",
+              "metadata", "missing-glyph", "mpath", "path", "pattern", "polygon", "polyline",
+              "radialgradient", "rect", "set", "solidcolor", "stop", "svg", "switch", "symbol",
+              "text", "textpath", "title", "tref", "tspan", "unknown", "use", "view", "vkern"}
 _URL_ATTRS = {"src", "href", "background", "srcset", "poster", "action", "formaction"}
 _VOID = {"br", "hr", "img", "image", "wbr", "col", "area", "source", "track"}
+# Never closed, so never held open inside a dropped element.
+_NO_END = _VOID | {"link", "meta", "base", "input", "embed", "param", "basefont", "bgsound",
+                   "frame", "keygen"}
 
 
 class EmailPages(NamedTuple):
@@ -68,36 +108,108 @@ class EmailPages(NamedTuple):
     replaced: tuple[str, ...] = ()
 
 
+def _first(attrs) -> dict[str, str]:
+    """The attributes by name, the first of a name kept, as a browser does."""
+    out: dict[str, str] = {}
+    for k, v in attrs:
+        out.setdefault(k.lower(), v or "")
+    return out
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit(":", 1)[-1]
+
+
+def _neutral(tag: str) -> str:
+    """A prefixed tag MuPDF would read as one dropped or skipped here, as a
+    span; any other tag as is."""
+    return "span" if ":" in tag and (_local(tag) in _DROP or _local(tag) in _SKIP) else tag
+
+
 class _Sanitizer(HTMLParser):
     def __init__(self, images: ImagePlan | None = None):
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
-        self.dropping = 0
+        # Tags open inside a dropped element, that element first (empty when
+        # nothing is dropped), with a count of each: every step stays O(1).
+        self.held: list[str] = []
+        self.counts: Counter = Counter()
         self.images = images
         self.tables = 0
 
+    def _hold(self, tag):
+        self.held.append(tag)
+        self.counts[tag] += 1
+
+    def _release(self, tag):
+        """Close tag and whatever it left open."""
+        while self.held:
+            last = self.held.pop()
+            self.counts[last] -= 1
+            if last == tag:
+                break
+        if not self.held:
+            self.counts.clear()
+
+    def _in_svg(self) -> bool:
+        return bool(self.held) and self.held[0] == "svg"
+
+    def _svg_html(self) -> bool:
+        return any(self.counts[t] for t in _SVG_HTML)
+
+    def _release_all(self):
+        self.held.clear()
+        self.counts.clear()
+
+    def _svg_text_shows(self) -> bool:
+        return (self._in_svg() and any(self.counts[t] for t in _SVG_TEXT)
+                and not any(self.counts[t] for t in _SVG_QUIET))
+
     def handle_starttag(self, tag, attrs):
+        if self._in_svg() and not self._svg_html() and (
+                tag in _SVG_BREAKOUT or (tag == "font" and any(
+                    k in ("color", "face", "size") for k, _v in attrs))):
+            if self._svg_text_shows():
+                self.out.append(" ")
+            self._release_all()
+        if self.held:
+            if self._svg_text_shows():
+                self.out.append(" ")  # SVG text runs are set apart
+            if tag not in _NO_END:
+                self._hold(tag)
+            return
         if tag in _DROP:
-            if tag not in _VOID:
-                self.dropping += 1
+            self._hold(tag)
             return
-        if self.dropping or tag in _SKIP:
+        if tag == "input":
+            self._input_text(attrs)
+        if tag in _CONTROLS:
+            self.out.append(" ")
+        if tag in _SKIP:
             return
-        # MuPDF draws <image> as <img>: both go through the plan, so every
-        # image drawn is sized, checked and recorded.
-        if tag in ("img", "image") and self.images is not None:
-            markup = self.images.img({k.lower(): v or "" for k, v in attrs}, self.tables > 0)
+        local = _local(tag)
+        # MuPDF draws <image> as <img>, and a prefixed one (<x:img>,
+        # <svg:image>) as its unprefixed self: all go through the plan, so
+        # every image drawn is sized, checked and recorded.
+        if local in ("img", "image") and self.images is not None:
+            markup = self.images.img(_first(attrs), self.tables > 0)
             if markup:
                 self.out.append(markup)
             return
         if tag == "table":
             self.tables += 1
+        # MuPDF reads <x:svg> or <x:style> as svg or style; a browser shows
+        # what is inside an unknown element. A plain span shows it here too.
+        tag = _neutral(tag)
         kept = []
         for name, value in attrs:
             value = value or ""
             if name.startswith("on"):
                 continue
-            # With a plan, images come only from it: no data: URL elsewhere.
+            # With a plan, images come only from it: no data: URL elsewhere,
+            # in whatever attribute (xlink:href, a prefixed src).
+            if self.images is not None and "data:" in value.lower():
+                continue
             if name in _URL_ATTRS and (self.images is not None
                                        or not value.strip().lower().startswith("data:")):
                 continue
@@ -108,18 +220,49 @@ class _Sanitizer(HTMLParser):
             kept.append(f' {name}="{html_lib.escape(value, quote=True)}"')
         self.out.append(f"<{tag}{''.join(kept)}>")
 
-    def handle_endtag(self, tag):
-        if tag in _DROP:
-            self.dropping = max(0, self.dropping - 1)
+    def _input_text(self, attrs):
+        a = _first(attrs)
+        if a.get("type", "").strip().lower() not in _INPUT_TEXT or "hidden" in a:
             return
-        if self.dropping or tag in _SKIP or tag in _VOID:
+        shown = a.get("value", "").strip() or a.get("placeholder", "").strip()
+        if shown:
+            self.out.append(f" {html_lib.escape(shown, quote=False)} ")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if not self.held:
+            self.handle_endtag(tag)
+        elif self.held[-1] == tag and tag not in _NO_END:
+            self._release(tag)  # self-closed: leaves nothing open
+
+    def handle_endtag(self, tag):
+        if self.held:
+            if self.counts[tag]:
+                if self._svg_text_shows():
+                    self.out.append(" ")
+                self._release(tag)
+                return
+            # In an <svg>, <video> or <audio> left open, the end tag of an
+            # element around it closes it too (and </br> ends an <svg>).
+            if not (self.held[0] in ("video", "audio") and tag not in _NO_END
+                    or self._in_svg() and (tag == "br" or tag not in _NO_END
+                                           and _local(tag) not in _SVG_NAMES)):
+                return  # an end tag of nothing open changes nothing
+            if self._svg_text_shows():
+                self.out.append(" ")
+            self._release_all()
+        if tag in _CONTROLS:
+            self.out.append(" ")
+        if tag in _DROP or tag in _SKIP or tag in _VOID:
+            return
+        if self.images is not None and _local(tag) in ("img", "image"):
             return
         if tag == "table":
             self.tables = max(0, self.tables - 1)
-        self.out.append(f"</{tag}>")
+        self.out.append(f"</{_neutral(tag)}>")
 
     def handle_data(self, data):
-        if not self.dropping:
+        if not self.held or self._svg_text_shows():
             self.out.append(html_lib.escape(data, quote=False))
 
 
@@ -279,7 +422,12 @@ def _plain_body(doc) -> str:
 
 
 _BLOCKS = {"p", "div", "br", "tr", "li", "table", "h1", "h2", "h3", "h4", "h5", "h6",
-           "blockquote", "pre", "hr", "ul", "ol"}
+           "blockquote", "pre", "hr", "ul", "ol",
+           # Other blocks the layout (MuPDF's Story) sets apart too.
+           "caption", "dl", "dt", "dd", "section", "article", "header", "footer", "nav",
+           "aside", "main", "figure", "figcaption", "address", "fieldset", "legend"}
+# Cells: apart only inside a table (a stray one is laid out inline).
+_CELLS = {"td", "th"}
 
 
 NEWLINE = chr(10)
@@ -291,14 +439,19 @@ class _TextOf(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self.tables = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag in _BLOCKS:
+        if tag == "table":
+            self.tables += 1
+        if tag in _BLOCKS or (tag in _CELLS and self.tables):
             self.parts.append(NEWLINE)
 
     def handle_endtag(self, tag):
-        if tag in _BLOCKS:
+        if tag in _BLOCKS or (tag in _CELLS and self.tables):
             self.parts.append(NEWLINE)
+        if tag == "table":
+            self.tables = max(0, self.tables - 1)
 
     def handle_data(self, data):
         self.parts.append(data)
@@ -452,6 +605,7 @@ def render_email_pages(doc, attachment_names: Sequence[str | Attachment] = (),
     would not land wholly on a page is left out of the body instead."""
     attachments = list(attachment_names)
     cache: dict = {}
+    body_hashes = data_image_hashes(doc.email_body_html) if doc.email_body_html else frozenset()
     # (plain, draw attachments' images, draw images read through a cid:):
     # every image; then data: images only (what was drawn before cid: images
     # were); then no attachment's image; then plain text.
@@ -466,7 +620,7 @@ def render_email_pages(doc, attachment_names: Sequence[str | Attachment] = (),
                           or (not keyed and not with_keys)):
             continue  # the same layout as an attempt before
         plan = None if plain else ImagePlan(attachments, load_image, keyed=keyed,
-                                            cache=cache, cid=cid)
+                                            cache=cache, cid=cid, body_hashes=body_hashes)
         try:
             result, missing = _attempt(doc, attachments, plain, plan)
         except ValueError:
@@ -503,7 +657,7 @@ def _attempt(doc, attachments, plain: bool, plan: ImagePlan | None
         header = _header_html(doc, names)
         pdf, pages, starts = _layout(header + body)
         if plan is not None:
-            off, low = plan.check(pdf)
+            off, low = plan.check(pdf, clip=_WHERE)
             if off:
                 logger.warning("%d inline attachment image(s) not wholly on the page; "
                                "leaving them out of the body", len(off))

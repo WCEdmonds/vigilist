@@ -76,6 +76,20 @@ KIND_SAMPLE = "sample"
 KIND_FULL = "full"
 
 
+REVIEW_CATEGORY = {"name": "needs_review", "color": "yellow",
+                   "description": "Not decided by the AI; an attorney should review"}
+
+
+def with_review_category(categories: list[dict] | None) -> list[dict]:
+    """The categories, with a review category added when none is there:
+    somewhere for documents the AI cannot decide, never a decision category.
+    Projects made before one was always added get it here."""
+    categories = list(categories or [])
+    if not any("review" in (c.get("name") or "") for c in categories):
+        categories.append(dict(REVIEW_CATEGORY))
+    return categories
+
+
 def fallback_category(categories: list[dict]) -> str:
     """Where a document the AI could not decide goes: "needs_review" when the
     project has it, else a category whose name says review."""
@@ -379,7 +393,7 @@ def in_flight_doc_ids(project: ReviewProject) -> set[UUID]:
 
 async def _build_chunk(db, project: ReviewProject, doc_ids: list[UUID], kind: str):
     """(requests, fallback rows for documents with nothing to read)."""
-    categories = project.categories or []
+    categories = with_review_category(project.categories)
     system_prompt = build_system_prompt(project.prompt_text, categories)
     schema = output_schema(categories)
     docs, parent_of = await _load_docs(db, doc_ids)
@@ -499,7 +513,7 @@ async def apply_finished_batches(db, project_id: int) -> bool:
     if not pending:
         await db.rollback()
         return True
-    categories = project.categories or []
+    categories = with_review_category(project.categories)
     records = [dict(b) for b in project.batches]
     changed = False
     for rec in records:
@@ -599,7 +613,7 @@ async def estimate(db, project: ReviewProject) -> dict:
                 no_content += 1
             chars += n
     billable = count - no_content
-    system_tokens = len(build_system_prompt(project.prompt_text, project.categories or [])) // 4
+    system_tokens = len(build_system_prompt(project.prompt_text, with_review_category(project.categories))) // 4
     input_tokens = chars // 4 + billable * EST_HEADER_TOKENS_PER_DOC
     # The system prompt is cached across requests: about one write, then reads.
     input_usd = (input_tokens + system_tokens * 1.25) * BATCH_USD_PER_INPUT_TOKEN \
