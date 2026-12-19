@@ -21,6 +21,7 @@ Usage: python reprepare_set_email_pages.py <production_set_id> <expected>
 """
 
 import asyncio
+from collections import Counter
 import multiprocessing
 import logging
 import os
@@ -36,7 +37,7 @@ from sqlalchemy import func, or_, select  # noqa: E402
 from sqlalchemy.orm import undefer  # noqa: E402
 
 from app.database import async_session  # noqa: E402
-from app.models import AuditLog, Document, ProductionSet, ProductionSetItem, Redaction  # noqa: E402
+from app.models import Annotation, AuditLog, Document, ProductionSet, ProductionSetItem, Redaction  # noqa: E402
 from app.services import tasks  # noqa: E402
 from app.services.email_pages import render_email_pages  # noqa: E402
 
@@ -68,6 +69,10 @@ def _page_count(job):
         return render_email_pages(SimpleNamespace(**snapshot), names).page_count
     except Exception:
         return None
+
+
+def fmt_counts(c) -> str:
+    return ", ".join(f"{k}={v}" for k, v in sorted(c.items())) or "none"
 
 
 def _now():
@@ -181,18 +186,31 @@ async def main_dated(set_id: int) -> None:
         )).scalar_one_or_none()
         gate(entry is not None, "no date restore has run for this production")
         restored = {d["id"] for d in entry.details.get("documents") or []}
-        reprepared = (await db.execute(
-            select(AuditLog.details).where(AuditLog.production_id == info["production_id"],
-                                           AuditLog.action == "production_set_pages_reprepared",
-                                           AuditLog.id > entry.id)
-        )).scalars().all()
-    done = {d["id"] for det in reprepared for d in det.get("documents") or []}
-    picked = [(did, disp, native, pages) for did, disp, native, pages in rows
-              if str(did) in restored and str(did) not in done]
-    print(f"prepared emails in the set: {len(rows)}; dated by the restore since imaging: {len(picked)}")
+        gate(bool(entry.details.get("restored_at")), "the restore entry has no time")
+        restored_at = datetime.fromisoformat(entry.details["restored_at"])
+        requested = dict((await db.execute(
+            select(Document.id, Document.imaging_requested_at)
+            .where(Document.id.in_([did for did, *_ in rows]))
+        )).all()) if rows else {}
+
+    def before_restore(did) -> bool:
+        # Pages made before the dates were written. A document re-prepared
+        # since has a later request time; one whose old pages an undo put back
+        # gets its old request time back, so a rerun picks it up again.
+        at = requested.get(did)
+        if at is None:
+            return True
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return at < restored_at
+
+    dated = [(did, disp, native, pages) for did, disp, native, pages in rows
+             if str(did) in restored and before_restore(did)]
+    picked = [r for r in dated if r[1] == "produce" and not r[2]]
+    print(f"prepared emails in the set: {len(rows)}; dated by the restore since imaging: "
+          f"{len(dated)}; produced in full as images: {len(picked)}; skipped "
+          f"{fmt_counts(Counter(r[1] + ('/native' if r[2] else '') for r in dated if r not in picked))}")
     gate(len(picked) > 0, "nothing to re-prepare")
-    gate(all(disp == "produce" and not native for _, disp, native, _ in picked),
-         "some of them were not produced in full as images")
     meta = {did: pages for did, _, _, pages in picked}
     ids = list(meta)
     out, errors = [], 0
@@ -210,6 +228,14 @@ async def main_dated(set_id: int) -> None:
                     out.append((did, meta[did], new))
     grew = sum(1 for _, old, new in out if new > old)
     print(f"laid out: {len(out)}; pages grow on {grew}; could not lay out: {errors}")
+    async with async_session() as db:
+        notes = (await db.execute(
+            select(func.count(Annotation.id), func.count(func.distinct(Annotation.document_id)))
+            .where(Annotation.document_id.in_(ids))
+        )).one()
+    # Reviewer notes are pinned to a page and a spot on it; a re-layout can move
+    # the text under them. Reported, not blocked (notes are internal work product).
+    print(f"reviewer notes on these emails' pages: {notes[0]} (on {notes[1]} emails)")
     gate(errors == 0, "some emails could not be laid out")
     await reprepare(set_id, info, out, "date_sent restored after the pages were made; "
                                        "re-prepared so the header shows the date")

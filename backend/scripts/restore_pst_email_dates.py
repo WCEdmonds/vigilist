@@ -40,7 +40,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import DateTime, bindparam, select, text  # noqa: E402
 from sqlalchemy.dialects.postgresql import ARRAY, UUID  # noqa: E402
 
-from app.config import settings  # noqa: E402
 from app.database import async_session  # noqa: E402
 from app.models import AuditLog, Document, IngestJob, ProductionSet, ProductionSetItem  # noqa: E402
 from app.services import pst_reader, storage  # noqa: E402
@@ -71,17 +70,39 @@ def parse_raw_date(raw):
 
 
 def field_key(from_, to, cc, subject, body):
-    """Exact-content key, stored the way ingest stores the fields (blank -> None)."""
+    """Exact-content key, stored the way ingest stores the fields (blank -> None).
+    None when there is too little to identify an email (no sender, or neither
+    subject nor body): such a key would match unrelated blank items."""
     parts = [v or None for v in (from_, to, cc, subject, body)]
+    if not parts[0] or not (parts[3] or parts[4]):
+        return None
     return hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+PR_MESSAGE_FLAGS = 0x0E07
+MSGFLAG_UNSENT = 0x0008
+EARLIEST = datetime(1990, 1, 1, tzinfo=timezone.utc)
+
+
+def _source_of(item, parsed) -> str:
+    """Where to_parsed took the date from, for an item with no header date:
+    'unsent' (a draft: its delivery time is only when it was last saved),
+    'submit' (client_submit_time: when it was sent) or 'delivery'."""
+    flags = pst_reader._prop_int(item, PR_MESSAGE_FLAGS) or 0
+    if flags & MSGFLAG_UNSENT:
+        return "unsent"
+    try:
+        return "submit" if getattr(item, "client_submit_time", None) is not None else "delivery"
+    except Exception:
+        return "delivery"
 
 
 def scan(handle, undated_hash, undated_key, dated_hash, found, stats):
     """Walk every item of an opened PST in the explode Job's order.
 
-    ``found['hash'][h]`` / ``found['key'][k]`` collect the raw dates seen for
-    undated fingerprints / content keys; ``found['check']`` pairs (stored,
-    recovered) for dated emails."""
+    ``found['hash'][h]`` collects (raw date, source) for undated fingerprints,
+    ``found['key'][k]`` raw dates for undated content keys (reported, never
+    written); ``found['check']`` pairs (stored, re-read) for dated emails."""
     for _path, folder in pst_reader.folders(handle):
         for pos in range(folder.get_number_of_sub_messages()):
             stats["items"] += 1
@@ -94,37 +115,42 @@ def scan(handle, undated_hash, undated_key, dated_hash, found, stats):
                 continue
             h = hashlib.sha256(_serialize_message(parsed)).hexdigest()
             if h in undated_hash:
-                found["hash"][h].add(parsed.date_sent or "")
-                stats["undated_fingerprint_hits"] += 1
+                found["hash"][h].add((parsed.date_sent or "", _source_of(item, parsed)))
                 continue
             if h in dated_hash:
                 found["check"].append((dated_hash[h], parse_raw_date(parsed.date_sent)))
                 continue
             k = field_key(parsed.from_, parsed.to, parsed.cc, parsed.subject, parsed.body_text)
-            if k in undated_key:
+            if k is not None and k in undated_key:
                 found["key"][k].add(parsed.date_sent or "")
 
 
 def resolve(undated, found):
-    """doc id -> (date, how) for each undated email with exactly one source date."""
-    out, why = {}, Counter()
+    """doc id -> (date, source) for each undated email whose own source item
+    (by fingerprint) has exactly one readable date and was sent. Content-only
+    matches are counted, never written: the item may not be the document's."""
+    out, why = {}, {}
     for doc_id, h, k in undated:
-        raws = found["hash"].get(h)
-        how = "fingerprint"
-        if not raws:
-            raws, how = found["key"].get(k), "content"
-        if not raws:
-            why["not found in source"] += 1
+        hits = found["hash"].get(h)
+        if not hits:
+            if k is not None and found["key"].get(k):
+                why[doc_id] = "content match only (not written)"
+            else:
+                why[doc_id] = "not found in source"
             continue
-        dates = {parse_raw_date(r) for r in raws}
+        dates = {parse_raw_date(r) for r, _ in hits}
+        sources = {src for _, src in hits}
+        if "unsent" in sources:
+            why[doc_id] = "unsent draft (no sent date)"
+            continue
         if len(dates) != 1:
-            why[f"{how}: several different source dates"] += 1
+            why[doc_id] = "several different source dates"
             continue
         dt = dates.pop()
         if dt is None:
-            why[f"{how}: source has no date" if raws == {""} else f"{how}: date not readable"] += 1
+            why[doc_id] = "source has no date" if {r for r, _ in hits} == {""} else "date not readable"
             continue
-        out[doc_id] = (dt, how)
+        out[doc_id] = (dt, "fingerprint/" + "+".join(sorted(sources)))
     return out, why
 
 
@@ -150,8 +176,12 @@ async def main(set_id: int, apply: bool) -> int:
         rows = (await db.execute(
             select(Document.id, Document.file_hash_sha256, Document.email_from, Document.email_to,
                    Document.email_cc, Document.email_subject, Document.text_content)
-            .where(*emails, Document.date_sent.is_(None))
+            .where(*emails, Document.date_sent.is_(None), ~Document.metadata_.has_key("Parent"))
         )).all()
+        kinds = dict((await db.execute(
+            select(Document.id, Document.metadata_["PST Item Type"].astext)
+            .where(*emails, Document.date_sent.is_(None))
+        )).all())
         set_disp = dict((await db.execute(
             select(ProductionSetItem.document_id, ProductionSetItem.disposition)
             .where(ProductionSetItem.production_set_id == set_id)
@@ -163,7 +193,8 @@ async def main(set_id: int, apply: bool) -> int:
     for doc_id, h, f, t, c, subj, body in rows:
         k = field_key(f, t, c, subj, body)
         undated.append((doc_id, h, k))
-        undated_key.add(k)
+        if k is not None:
+            undated_key.add(k)
         if h:
             undated_hash.add(h)
     del rows
@@ -216,19 +247,26 @@ async def main(set_id: int, apply: bool) -> int:
     agree = sum(1 for stored, got in found["check"] if got is not None and stored == got)
     differ = sum(1 for stored, got in found["check"] if got is not None and stored != got)
     nodate = sum(1 for _, got in found["check"] if got is None)
-    print(f"== method check on already-dated emails found by fingerprint: {len(found['check'])} "
+    print(f"== fingerprint check on already-dated emails found again: {len(found['check'])} "
           f"(same date {agree}, different {differ}, source undated {nodate})")
 
     restored, why = resolve(undated, found)
     print(f"== undated emails with a date recovered: {len(restored)} of {len(undated)}; "
           f"by {fmt(Counter(how for _, how in restored.values()))}")
-    print(f"   not recovered: {fmt(why)}")
+    print(f"   not recovered: {fmt(Counter(why.values()))}")
+    in_set = Counter("/".join((set_disp[d], r, kinds.get(d) or "email"))
+                     for d, r in why.items() if d in set_disp)
+    print(f"   not recovered in this set (disposition/reason/item type): {fmt(in_set)}")
     print(f"   recovered in this set by disposition: "
           f"{fmt(Counter(set_disp[d] for d in restored if d in set_disp))}")
 
+    now = datetime.now(timezone.utc)
+    implausible = sum(1 for dt, _ in restored.values() if not EARLIEST <= dt <= now)
+    print(f"   restored dates outside 1990..now: {implausible}")
     gates = {
-        "method check found dated emails": len(found["check"]) > 0,
-        "method check agrees on every dated email": differ == 0,
+        "fingerprints reproduce (dated emails found again)": len(found["check"]) > 0,
+        "every dated email re-reads to its stored date": differ == 0,
+        "every restored date is plausible": implausible == 0,
         "something to restore": len(restored) > 0,
     }
     for name, ok in gates.items():
@@ -247,6 +285,7 @@ async def main(set_id: int, apply: bool) -> int:
         "WHERE d.id = v.id AND d.date_sent IS NULL RETURNING d.id"
     ).bindparams(bindparam("ids", type_=ARRAY(UUID(as_uuid=True))),
                  bindparam("dts", type_=ARRAY(DateTime(timezone=True))))
+    restored_at = datetime.now(timezone.utc)  # pages made before this lack the date
     async with async_session() as db:
         async with db.begin():
             written = {r[0] for r in (await db.execute(
@@ -261,6 +300,7 @@ async def main(set_id: int, apply: bool) -> int:
                     "reason": "PST ingest dropped dates with fractional seconds; restored from "
                               "the source PST (date_sent was empty; nothing overwritten)",
                     "production_set_id": set_id,
+                    "restored_at": restored_at.isoformat(),
                     "documents": [{"id": str(d), "date_sent": restored[d][0].isoformat(),
                                    "matched_by": restored[d][1]} for d in ids if d in written],
                 },

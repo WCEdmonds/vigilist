@@ -1,9 +1,11 @@
-# One-off maintenance (public repository: counts only). Current step,
-# READ-ONLY: re-read the production's source PSTs and count how many of the
-# emails ingest left undated (backend/scripts/restore_pst_email_dates.py) can
-# get their date back. Writing needs --apply and a separate go-ahead. Runs only
-# on pushes to this branch, never on main; delete the branch once done.
-name: Restore email dates (one-off) - read-only count
+# One-off maintenance (public repository: counts only). Current step, WRITES
+# (approved by the matter owner): re-read the production's source PSTs and fill
+# the dates ingest dropped (backend/scripts/restore_pst_email_dates.py --apply;
+# only empty dates, every gate must pass, audit-logged), then re-prepare the
+# set's produced emails whose date was restored so their header shows it
+# (reprepare_set_email_pages.py --dated), then wait for imaging. Runs only on
+# pushes to this branch, never on main; delete the branch once done.
+name: Restore email dates (one-off) - write
 
 on:
   push:
@@ -44,7 +46,7 @@ jobs:
       - name: Install
         working-directory: backend
         run: pip install -q -r requirements.txt
-      - name: Restore email dates from the source PSTs - count only (read-only)
+      - name: Restore email dates, then re-prepare the produced emails that got one
         working-directory: backend
         run: |
           set -euo pipefail
@@ -59,4 +61,9 @@ jobs:
                        + "export \(.name)=\(.value | @sh)"' > "$ENV_FILE"
           grep -q '^export VIGILIST_DATABASE_URL=' "$ENV_FILE" || { echo "::error::no database URL"; exit 1; }
           source "$ENV_FILE"
-          python scripts/restore_pst_email_dates.py "$PRODUCTION_SET_ID"
+          echo "### 1. restore dates"
+          python scripts/restore_pst_email_dates.py "$PRODUCTION_SET_ID" --apply
+          echo "### 2. re-prepare produced emails that got a date"
+          python scripts/reprepare_set_email_pages.py "$PRODUCTION_SET_ID" --dated
+          echo "### 3. wait for imaging"
+          python scripts/reprepare_status.py "$PRODUCTION_SET_ID" 40
