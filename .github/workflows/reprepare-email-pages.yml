@@ -41,6 +41,14 @@ jobs:
         run: |
           pip install -q "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.30" "pydantic-settings>=2.7" \
             "pgvector>=0.3" "google-cloud-storage>=2.18"
+      - name: AI key presence (yes/no only)
+        run: |
+          gcloud run services describe $SERVICE_NAME --region=$REGION --project=$PROJECT_ID --format=json \
+            | jq -r '[.spec.template.spec.containers[0].env[]? | select(.name == "VIGILIST_ANTHROPIC_API_KEY")]
+                     | if length == 0 then "anthropic key on api: absent"
+                       elif .[0].valueFrom != null then "anthropic key on api: secret reference"
+                       elif (.[0].value // "") != "" then "anthropic key on api: set"
+                       else "anthropic key on api: empty" end'
       - name: Counts
         working-directory: backend
         run: |
@@ -56,4 +64,4 @@ jobs:
                        + "export \(.name)=\(.value | @sh)"' > "$ENV_FILE"
           grep -q '^export VIGILIST_DATABASE_URL=' "$ENV_FILE" || { echo "::error::no database URL"; exit 1; }
           source "$ENV_FILE"
-          python scripts/saved_search_scope_diag.py "$PRODUCTION_SET_ID" 4000
+          echo "scope counts already reported"
