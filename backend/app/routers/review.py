@@ -73,10 +73,7 @@ async def _validated_categories(db, production_id: int, categories: list[dict]) 
         if tag_ids:
             item["tag_ids"] = list(dict.fromkeys(tag_ids))
         out.append(item)
-    if not any(c["name"] == "needs_review" or "review" in c["name"] for c in out):
-        # Somewhere for documents the AI cannot decide, never a decision category.
-        out.append({"name": "needs_review", "color": "yellow",
-                    "description": "Not decided by the AI; an attorney should review"})
+    out = arb.with_review_category(out)
     if wanted:
         usable = set((await db.execute(
             select(Tag.id).where(Tag.id.in_(wanted), tags_visible_in([production_id]))
@@ -842,7 +839,10 @@ async def _scoped_run(db, user, production_id: int, project_id: int) -> dict:
     # Settle batches that have ended (e.g. canceled by a pause) first.
     await arb.apply_finished_batches(db, project_id)
     project = await _locked_project(db, production_id, project_id)
-    if any(b.get("kind") == arb.KIND_FULL for b in arb.pending_batches(project)):
+    pending = arb.pending_batches(project)
+    # A chunk sent before chunks recorded their documents cannot be told
+    # apart from the rest: wait for it rather than classify its documents twice.
+    if any(b.get("kind") == arb.KIND_FULL or not b.get("doc_ids") for b in pending):
         raise HTTPException(status_code=409, detail=_RESULTS_PENDING)
     # A sample still out keeps its documents; the run takes the rest.
     in_flight = arb.in_flight_doc_ids(project)
@@ -919,7 +919,8 @@ async def _project_out(db: AsyncSession, project: ReviewProject) -> ReviewProjec
         id=project.id, production_id=project.production_id,
         name=project.name, prompt_text=project.prompt_text,
         prompt_versions=project.prompt_versions or [],
-        categories=project.categories or DEFAULT_CATEGORIES,
+        categories=(arb.with_review_category(project.categories) if project.scope is not None
+                    else project.categories or DEFAULT_CATEGORIES),
         sample_size=project.sample_size, agreement_threshold=project.agreement_threshold,
         status=project.status, is_primary=project.is_primary,
         total_documents=project.total_documents,

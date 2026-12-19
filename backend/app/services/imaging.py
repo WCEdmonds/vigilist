@@ -26,7 +26,7 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import undefer
 
 from app.models import Document, Redaction
-from app.services.email_images import Attachment, is_image_name
+from app.services.email_images import Attachment, eight_bit, is_image_name, produced_transparency
 from app.services.email_pages import render_email_pages
 from app.services.ingest_pdf import iter_pdf_pages, upload_page_assets
 from app.services.office_convert import OFFICE_EXTS, SPREADSHEET_EXTS, check_page_count, convert_to_pdf
@@ -72,21 +72,19 @@ def on_white(frame):
 
     Falls back to the plain conversion where the transparency cannot be
     trusted: an alpha channel that is nowhere opaque (BMPs that declare one
-    and leave it at zero) or a palette Pillow cannot apply."""
+    and leave it at zero) or a palette Pillow cannot apply. An email draws
+    an image inline in place of it only where MuPDF hides the same
+    (email_images.produced_transparency)."""
     from PIL import Image
 
-    if frame.mode in ("RGBA", "LA", "PA") or (
-            frame.mode in ("P", "L", "RGB") and "transparency" in frame.info):
-        try:
-            rgba = frame.convert("RGBA")
-            alpha = rgba.getchannel("A")
-            if alpha.getextrema()[1] > 0:
-                page = Image.new("RGB", rgba.size, "white")
-                page.paste(rgba, mask=alpha)
-                return page
-        except Exception:
-            pass
-    return frame.convert("RGB")
+    frame = eight_bit(frame)
+    found = produced_transparency(frame)
+    if found is None:
+        return frame.convert("RGB")
+    rgba, alpha = found
+    page = Image.new("RGB", rgba.size, "white")
+    page.paste(rgba, mask=alpha)
+    return page
 
 
 def native_first(doc) -> bool:

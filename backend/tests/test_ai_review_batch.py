@@ -5,6 +5,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+import uuid
 
 import pytest
 from fastapi import HTTPException
@@ -203,3 +204,55 @@ def test_csv_cells_never_start_as_formulas():
     assert rr._csv_safe("@x") == "'@x"
     assert rr._csv_safe("plain") == "plain"
     assert rr._csv_safe(90) == 90
+
+
+@pytest.mark.parametrize("pending, refused", [
+    ([{"state": "processing", "kind": "sample", "doc_ids": [str(uuid.uuid4())]}], False),
+    ([{"state": "processing", "kind": "full", "doc_ids": [str(uuid.uuid4())]}], True),
+    # Sent before chunks recorded their documents: which ones is unknown.
+    ([{"state": "processing", "kind": "sample", "count": 3}], True),
+])
+def test_a_run_waits_for_a_chunk_whose_documents_it_cannot_tell(monkeypatch, pending, refused):
+    import app.routers.review as review_router
+
+    project = SimpleNamespace(id=7, batches=pending, prompt_versions=None, scope_document_ids=[],
+                              status="reviewing_sample", total_documents=0)
+
+    async def nothing(*a, **k):
+        return None
+
+    async def locked(db, production_id, project_id):
+        return project
+
+    async def remaining(db, p):
+        return [uuid.uuid4()]
+
+    async def sent(db, project_id, budget_s=0):
+        return 0
+
+    monkeypatch.setattr(review_router.arb, "apply_finished_batches", nothing)
+    monkeypatch.setattr(review_router, "_locked_project", locked)
+    monkeypatch.setattr(review_router.arb, "remaining_documents", remaining)
+    monkeypatch.setattr(review_router, "log_action", nothing)
+    monkeypatch.setattr(review_router, "_send_some", sent)
+    db = SimpleNamespace(commit=nothing)
+    run = review_router._scoped_run(db, SimpleNamespace(id="u"), 1, 7)
+    if refused:
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(run)
+        assert exc.value.status_code == 409
+    else:
+        assert asyncio.run(run)["status"] == "running"
+
+
+def test_a_project_made_without_a_review_category_gets_one_everywhere_it_is_read():
+    old = [{"name": "responsive"}, {"name": "not_responsive"}]
+    cats = arb.with_review_category(old)
+    assert [c["name"] for c in cats] == ["responsive", "not_responsive", "needs_review"]
+    assert old == [{"name": "responsive"}, {"name": "not_responsive"}]  # not changed in place
+    assert "needs_review" in arb.output_schema(cats)["properties"]["decision"]["enum"]
+    assert '"needs_review"' in arb.build_system_prompt("criteria", cats)
+    # One already there (by any review name) is kept, nothing added.
+    named = [{"name": "hot"}, {"name": "for_review"}]
+    assert arb.with_review_category(named) == named
+    assert arb.with_review_category(None) == [arb.REVIEW_CATEGORY]

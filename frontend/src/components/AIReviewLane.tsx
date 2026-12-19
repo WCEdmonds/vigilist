@@ -260,7 +260,8 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
         const updated = await listReviewProjects(productionId);
         setProjects(updated);
         const fresh = updated.find(p => p.id === projectId);
-        if (fresh && PROCESSING_STATUSES.includes(fresh.status)) {
+        // Only a run that did start: a sample still running means it did not.
+        if (fresh && fresh.status === 'running') {
           setStalledProjectId(null);
           setActiveProject(prev => prev && prev.id === projectId ? { ...prev, ...fresh } : prev);
           return;

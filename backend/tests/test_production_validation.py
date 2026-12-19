@@ -802,7 +802,8 @@ def _body(*images):
 
 
 def _legacy_set(body, privileged_logo=True, logo_tags=(), parent=None, email_tags=(),
-                logo_member=False, laid_out=True, email_override=None, omit=False):
+                logo_member=False, laid_out=True, email_override=None, omit=False,
+                family=EMAIL, siblings=(), more_privileged=(), logo_type="png"):
     p, a = uuid4(), uuid4()
     doc_rows = [(p, EMAIL, email_override, ["p1.png"], None, None)]
     info = [(p, "email", None, "done", EMAIL, None)]
@@ -811,13 +812,15 @@ def _legacy_set(body, privileged_logo=True, logo_tags=(), parent=None, email_tag
         info.append((a, "png", LOGO_PATH, "done", EMAIL, None))
     legends = [(p, n, t) for n, t in email_tags] + [(a, n, t) for n, t in logo_tags]
     db = _inline_db(doc_rows=doc_rows, inline_rows=[], info=info,
-                    privileged=[a] if privileged_logo else [], legends=legends,
-                    outside=[] if logo_member else [(a, LOGO, None)])
+                    privileged=([a] if privileged_logo else []) + list(more_privileged),
+                    legends=legends,
+                    outside=([] if logo_member else [(a, LOGO, None)])
+                    + [(sid, ctl, None) for sid, _f, _s, _p, _t, ctl in siblings])
     db.responders[:0] = [
-        ("documents.imaged_from = ", FakeResult(rows=[(p, EMAIL, EMAIL)] if laid_out else [])),
+        ("documents.imaged_from = ", FakeResult(rows=[(p, family, EMAIL)] if laid_out else [])),
         ("documents.file_hash_sha256 IS NOT NULL", FakeResult(rows=[
-            (p, EMAIL, "msg.eml", "email", _sha(b"email"), None),
-            (a, EMAIL, "image001.png", "image", _sha(SECRET_PNG), parent)])),
+            (p, family, _sha(b"email"), None, "email", EMAIL),
+            (a, family, _sha(SECRET_PNG), parent, logo_type, LOGO), *siblings])),
         ("documents.email_body_html", FakeResult(rows=[(p, body)])),
     ]
     ids = [p, a] if logo_member else [p]
@@ -829,6 +832,14 @@ def test_a_legacy_layout_drawing_a_privileged_image_conflicts():
     [c] = out["inline_withheld"]
     assert (c["document_id"], c["attachment_document_id"]) == (str(p), str(a))
     assert "privilege-tagged" in c["detail"] and out["total"] == 1
+
+
+def test_a_legacy_layout_checks_every_own_attachment_whatever_its_name_and_spelling():
+    """That layout drew a data: image by its bytes, unquoted or not: an
+    attachment named "attachment" (no extension) is still caught."""
+    b64 = base64.b64encode(SECRET_PNG).decode()
+    p, a, _db, out = _legacy_set(f"<p>x</p><img src=data:image/png;base64,{b64} width=40 height=20>")
+    assert [c["attachment_document_id"] for c in out["inline_withheld"]] == [str(a)]
 
 
 def test_a_legacy_layout_drawing_an_image_with_a_stricter_legend_conflicts():
@@ -851,6 +862,27 @@ def test_a_legacy_layout_is_fine_when_nothing_that_matters_shows(case):
     # The body is read only where an image that matters could show.
     read = any("documents.email_body_html" in q for q in db.executed)
     assert read is (case == "not-in-body")
+
+
+def test_a_legacy_layout_checks_an_own_image_that_ingest_called_an_email():
+    """A part named *.eml is filed as an email whatever its bytes: one
+    naming its email as Parent is still its own."""
+    p, a, _db, out = _legacy_set(_body(SECRET_PNG), parent=EMAIL, logo_type="email")
+    assert [c["attachment_document_id"] for c in out["inline_withheld"]] == [str(a)]
+
+
+def test_a_legacy_layout_in_a_zip_never_counts_the_zips_other_emails():
+    """The emails a zip holds share its family with no Parent: none is an
+    attachment of another, so a privileged one never has a body read."""
+    box, sib = uuid4(), uuid4()
+    zip_family = "ACME 000100"
+    p, a, db, out = _legacy_set(
+        _body(OTHER_PNG), privileged_logo=False, parent=EMAIL, family=zip_family,
+        more_privileged=[sib], siblings=[
+            (box, zip_family, _sha(b"zip"), None, "zip", zip_family),
+            (sib, zip_family, _sha(OTHER_PNG), None, "email", "ACME 000101")])
+    assert out["inline_withheld"] == [] and out["total"] == 0
+    assert not any("documents.email_body_html" in q for q in db.executed)
 
 
 def test_a_legacy_layout_never_leaves_anything_out():

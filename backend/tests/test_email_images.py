@@ -428,3 +428,271 @@ def test_no_other_tag_carries_a_data_url_into_the_layout():
     out = ep.sanitize_body_html(f'<p><a href="{uri}">x</a><input type="image" src="{uri}">'
                                 f'<td background="{uri}">y</td></p>', plan)
     assert "data:" not in out
+
+
+# ── Hardening: markup, page edges, pixel modes, stale cids ──────────────────
+
+@pytest.mark.parametrize("svg", ["x:svg", "svg:svg", "svg"])
+def test_a_prefixed_svg_never_draws_an_image_outside_the_plan(svg):
+    """MuPDF draws <x:svg><x:image xlink:href=data:> like an unprefixed one:
+    unrecorded, it would bypass the leak guard."""
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    pfx = svg.split(":")[0] + ":" if ":" in svg else ""
+    html = (f'<p>Hello Bob</p><{svg} width="120" height="40"><{pfx}image xlink:href="{uri}" '
+            f'width="120" height="40"/></{svg}><p>Thanks Alice</p>')
+    plan = ei.ImagePlan([_att("k", "image001.png", LOGO)])
+    assert "data:" not in ep.sanitize_body_html(html, plan)
+    pages = ep.render_email_pages(_email(html), [_att("k", "image001.png", LOGO)])
+    assert _images(pages.pdf) == [] and pages.drawn == ()
+
+
+def test_no_attribute_carries_a_data_url_past_the_plan():
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    plan = ei.ImagePlan([_att("k", "image001.png", LOGO)])
+    out = ep.sanitize_body_html(f'<p xlink:href="{uri}" data-x="{uri}" '
+                                f'o:src="{uri}">x</p><x:img src="{uri}">', plan)
+    assert out.count("data:") == 1 and plan.keys() == {"k"}   # the <x:img>, through the plan
+
+
+def test_an_icon_running_into_the_margin_stays_an_attachment():
+    """Story hides what runs past the layout's rect: a drawing partly hidden
+    doesn't stand in for the attachment."""
+    icon = _png(16, 16, label=None)
+    html = ('<table><tr><td style="width:530pt">x</td>'
+            '<td><img src="cid:icon.png@x"></td></tr></table>')
+    pages = ep.render_email_pages(_email(html), [_att("k", "icon.png", icon)], lambda key: icon)
+    assert pages.replaced == ()
+    assert "icon.png" in (_attachments_line(pages.pdf) or "")
+
+
+def test_a_16_bit_image_is_drawn_but_never_replaces_its_attachment():
+    import numpy as np
+
+    arr = np.zeros((60, 100), dtype=np.uint16)
+    arr[:, 30:60], arr[:, 60:] = 20000, 50000
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="TIFF")
+    data = buf.getvalue()
+    loaded = ei.load_image(data)
+    assert loaded is not None and not loaded.tiny
+    pages = ep.render_email_pages(_email('<p>Scan <img src="cid:scan.tif@x"></p>'),
+                                  [_att("k", "scan.tif", data)], lambda key: data)
+    assert pages.drawn == ("k",) and pages.replaced == ()
+
+
+def test_an_overflowing_size_counts_as_none_given():
+    """A width too big for a float is ignored, never laid out as nan."""
+    import re
+
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    out = ep.sanitize_body_html(f'<p><img src="{uri}" width="{"9" * 400}" height="10"></p>',
+                                ei.ImagePlan([]))
+    assert re.findall(r"width:([^;]+)pt;height:([^\"]+)pt", out) == [("22.50", "7.50")]   # 10 px high, the aspect kept
+    assert ei._length_pt("9" * 400) is None
+
+
+def test_a_stale_cid_never_redraws_an_attachment_ingest_resolved():
+    """Ingest turned this message's image001.png into a data: image; a
+    cid: naming the same file is a quoted reply's, not in this message."""
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    html = (f'<p>Alice<br><img src="{uri}"></p>'
+            '<blockquote><p>Earlier: <img src="cid:image001.png@01DA1111.BBBB"></p></blockquote>')
+    pages = ep.render_email_pages(_email(html), [_att("k", "image001.png", LOGO)], lambda key: LOGO)
+    assert len(_images(pages.pdf)) == 1 and pages.drawn == ("k",)
+
+
+def test_a_cid_still_resolves_when_the_body_has_no_data_image_of_it():
+    pages = ep.render_email_pages(_email('<p>Alice<br><img src="cid:image001.png@01DA"></p>'),
+                                  [_att("k", "image001.png", LOGO)], lambda key: LOGO)
+    assert pages.drawn == ("k",)
+
+
+def test_every_attachment_with_the_drawn_bytes_is_recorded_as_drawn():
+    """One logo attached twice, one copy privileged: the image shows both."""
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    atts = [_att("a1", "image001.png", LOGO), _att("a2", "image002.png", LOGO)]
+    pages = ep.render_email_pages(_email(f'<p>Alice<br><img src="{uri}"></p>'), atts)
+    assert pages.drawn == ("a1", "a2") and pages.replaced == ("a1",)
+
+
+def test_the_same_logo_twice_still_claims_each_copy():
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    atts = [_att("a1", "image001.png", LOGO), _att("a2", "image002.png", LOGO)]
+    pages = ep.render_email_pages(_email(f'<p><img src="{uri}"> and <img src="{uri}"></p>'), atts)
+    assert pages.drawn == ("a1", "a2") and pages.replaced == ("a1", "a2")
+
+
+@pytest.mark.parametrize("spell", [
+    '<img src="{u}">', "<img src='{u}'>", '<img src={u}>', '<img src={u} width=40 height=20>',
+    '<img src="{e}">', '<img\nsrc = "{u}"\n/>', '<IMG SRC="{U}">',
+], ids=["double", "single", "unquoted", "unquoted-more-attrs", "entities", "spaced", "upper"])
+def test_data_image_hashes_reads_every_spelling(spell):
+    b64 = base64.b64encode(LOGO).decode()
+    u = f"data:image/png;base64,{b64}"
+    html = spell.format(u=u, e=u.replace(":", "&#58;").replace("/", "&#x2F;"),
+                        U=f"DATA:image/png;base64,{b64}")
+    assert ei.data_image_hashes(html) == {hashlib.sha256(LOGO).hexdigest()}
+
+
+def _one_bit_trns():
+    """1-bit grey with a transparent colour: MuPDF hides the ink, Pillow
+    (so the attachment's own page) shows it."""
+    im = Image.new("1", (32, 32), 1)
+    ImageDraw.Draw(im).rectangle((4, 4, 27, 27), fill=0)
+    buf = io.BytesIO()
+    im.save(buf, "PNG", transparency=0)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "1-trns"])
+def test_an_image_drawn_hidden_never_replaces_its_attachment(mode):
+    """Story draws nothing (or less) there; the attachment produced alone
+    shows its colours (imaging.on_white): the drawing can't stand in for it."""
+    if mode == "1-trns":
+        icon = _one_bit_trns()
+    else:
+        color = (0, 70, 140, 0) if mode == "RGBA" else (90, 0)
+        icon = _png(32, 32, color=color, mode=mode, label=None)
+    assert ei.load_image(icon).tiny is False
+    assert ei.load_image(_png(32, 32, label=None)).tiny is True
+    pages = ep.render_email_pages(_email('<p>Hi <img src="cid:icon.png@x"> there</p>'),
+                                  [_att("k", "icon.png", icon)], lambda key: icon)
+    assert pages.drawn == ("k",) and pages.replaced == ()
+    assert "icon.png" in (_attachments_line(pages.pdf) or "")
+
+
+@pytest.mark.parametrize("html", [
+    "<p>Hello Bob</p><p><o:title>Privileged memo</o:title> attached</p>",
+    "<p>Hello Bob</p><x:form><p>Privileged memo</p></x:form>",
+    "<p>Hello Bob</p><x:svg width=20 height=20><p>Privileged memo</p><p>Thanks</p>",
+    "<p>Hello Bob</p><p><x:style>Privileged memo</p><p>bye</p>",
+    "<p>Hello Bob</p><x:embed src=x><p>Privileged memo</p>",
+])
+def test_a_prefixed_tag_shows_what_is_inside_it_as_a_browser_does(html):
+    for plan in (None, ei.ImagePlan([])):
+        assert "Privileged memo" in ep.sanitize_body_html(html, plan)
+    assert "Privileged memo" in _text(ep.render_email_pages(_email(html), []).pdf)
+
+
+def test_a_transparent_logo_read_alike_by_both_still_replaces_its_attachment():
+    im = Image.new("RGBA", (40, 20), (0, 0, 0, 0))
+    ImageDraw.Draw(im).ellipse((2, 2, 18, 18), fill=(200, 30, 30, 160))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    assert ei.load_image(buf.getvalue()).tiny is True
+    pal = io.BytesIO()
+    im.convert("RGB").convert("P").save(pal, "GIF", transparency=0)
+    assert ei.load_image(pal.getvalue()).tiny is True
+
+
+@pytest.mark.parametrize("html", [
+    "<p>Hello Bob</p><form action=x><p>Privileged memo</p></form><p>Thanks</p>",
+    "<p>Hello Bob</p><noscript><p>Privileged memo</p></noscript>",
+    "<p>Hello Bob</p><object data=x.swf><param name=a value=b><p>Privileged memo</p></object>",
+    "<p>Hello Bob</p><embed src=x.swf><p>Privileged memo</p>",
+    # A browser ends an unclosed <svg> or <head> at these.
+    "<p>Hello Bob</p><svg width=1 height=1><p>Privileged memo</p><p>Thanks</p>",
+    "<p>Hello Bob</p><svg><g><font color=red>Privileged memo</font></g>",
+    "<html><head><meta charset=utf-8><style>p{}</style><body><p>Privileged memo</p>",
+    # SVG text shows in a browser.
+    '<p>Hello Bob</p><svg><text x="0" y="15">Privileged <tspan>memo</tspan></text></svg>',
+])
+def test_what_a_browser_shows_is_laid_out(html):
+    for plan in (None, ei.ImagePlan([])):
+        out = ep.sanitize_body_html(html, plan)
+        assert "Privileged" in out and "memo" in out
+    text = _text(ep.render_email_pages(_email(html), []).pdf)
+    assert "Privileged" in text and "memo" in text
+
+
+@pytest.mark.parametrize("html", [
+    "<head><title>Privileged</title><style>p{color:red}</style></head><p>Hello</p>",
+    "<svg><style>.a{}</style><title>Privileged</title><rect/></svg><p>Hello</p>",
+    "<script>Privileged()</script><p>Hello</p>",
+    "<video><p>Privileged</p></video><p>Hello</p>",
+])
+def test_what_a_browser_hides_stays_out_and_what_follows_shows(html):
+    out = ep.sanitize_body_html(html, ei.ImagePlan([]))
+    assert "Privileged" not in out and "Hello" in out
+
+
+def test_an_svg_still_draws_no_image():
+    uri = "data:image/png;base64," + base64.b64encode(LOGO).decode()
+    html = (f'<svg><text>Hi</text><image href="{uri}"/><foreignObject><img src="{uri}">'
+            f'</foreignObject></svg><p>Thanks</p>')
+    pages = ep.render_email_pages(_email(html), [_att("k", "image001.png", LOGO)])
+    assert _images(pages.pdf) == [] and pages.drawn == ()
+
+
+@pytest.mark.parametrize("html, words", [
+    # Cells pasted with no space between them (Gmail, Sheets).
+    ("<table><tr><td>Quarter</td><td>Revenue</td></tr><tr><td>Q1</td><td>1200</td></tr></table>",
+     ["Quarter Revenue", "Q1", "1200"]),
+    ('<form><input type=text value="Answer one"><input type=submit value="Send it">'
+     '<input type=hidden value="Secret"><textarea>Comment two</textarea></form>',
+     ["Answer one", "Send it", "Comment two"]),
+    ("<html><head><meta charset=utf-8><style>p{}</style>Loose words<br>More</head><p>Body</p>",
+     ["Loose words", "More", "Body"]),
+    ("<table><tr><td><svg width=10 height=10><circle r=4></td><td>Next cell</td></tr></table>",
+     ["Next cell"]),
+    ('<p>Before <img src="cid:image001.png@x" alt="Logo India" width=133 height=67> After</p>',
+     ["Logo India"]),
+    ('<svg><text><tspan x="0">Revenue</tspan><tspan x="0" dy="20">Total</tspan></text></svg>',
+     ["Revenue", "Total"]),
+])
+def test_the_page_shows_what_the_viewer_shows_apart(html, words):
+    pages = ep.render_email_pages(_email(html), [])
+    text = " ".join(_text(pages.pdf).split())
+    for w in words:
+        assert w in text
+    assert "Secret" not in text and "RevenueTotal" not in text and "Q11200" not in text
+
+
+@pytest.mark.parametrize("img", ['<img src="cid:x" alt="Spacer" width=1 height=1>',
+                                 '<img src="cid:x" alt="Hidden" style="display:none">'])
+def test_no_alt_text_where_a_browser_shows_none(img):
+    assert ep.sanitize_body_html(f"<p>{img}</p>", ei.ImagePlan([])) == "<p></p>"
+
+
+@pytest.mark.parametrize("html", [
+    "<svg>" + "<g>" * 40000 + "</svg><p>Tail</p>",
+    "<template>" + "<p>x" * 40000 + "</template><p>Tail</p>",
+    "<svg>" + "</x>" * 40000 + "<p>Tail</p>",
+])
+def test_a_broken_body_is_sanitized_in_linear_time(html):
+    import time
+    start = time.monotonic()
+    out = ep.sanitize_body_html(html, ei.ImagePlan([]))
+    assert time.monotonic() - start < 3 and "Tail" in out
+
+
+def test_a_gif_frame_smaller_than_its_screen_still_replaces_its_attachment():
+    """MuPDF fills the uncovered screen opaque, Pillow transparent: the
+    drawing shows all the attachment's page shows, and more."""
+    import struct
+    frame = Image.new("P", (20, 20), 1)
+    frame.putpalette([0, 0, 0, 255, 0, 0, 0, 0, 255] + [0] * 759)
+    ImageDraw.Draw(frame).rectangle((5, 5, 14, 14), fill=2)
+    buf = io.BytesIO()
+    frame.save(buf, "GIF", transparency=1)
+    data = bytearray(buf.getvalue())
+    # Logical screen 48x48; the image descriptor (after the colour table) at (10, 10).
+    data[6:10] = struct.pack("<HH", 48, 48)
+    i = data.index(b"\x2c", 13 + 3 * (2 ** ((data[10] & 7) + 1)))
+    data[i + 1:i + 5] = struct.pack("<HH", 10, 10)
+    assert Image.open(io.BytesIO(bytes(data))).size == (48, 48)
+    assert ei.load_image(bytes(data)).tiny is True
+
+
+def test_a_16_bit_grey_image_is_scaled_not_clipped():
+    import numpy as np
+    from app.services import imaging
+    ramp = (np.arange(64 * 64, dtype=np.uint32).reshape(64, 64) * 16).astype(np.uint16)
+    src = Image.fromarray(ramp)
+    assert src.mode.startswith("I;16")
+    out = np.asarray(imaging.on_white(src))
+    assert out.min() == 0 and len(np.unique(out)) > 200
+    buf = io.BytesIO()
+    src.save(buf, "TIFF")
+    drawn = fitz.Pixmap(ei.load_image(buf.getvalue()).data)
+    assert len(set(drawn.samples)) > 200

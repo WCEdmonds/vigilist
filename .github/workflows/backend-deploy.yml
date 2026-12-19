@@ -10,6 +10,13 @@ on:
       - '.github/workflows/backend-deploy.yml'
   workflow_dispatch:
 
+# One deploy at a time: overlapping runs could leave one run's worker beside
+# another's API (or an older commit deployed last). A run waiting behind the
+# one in progress is replaced by a newer push, never the one in progress.
+concurrency:
+  group: backend-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -123,7 +130,7 @@ jobs:
       # 2026-10-07 and 2026-10-30). Large PSTs/mboxes are unpacked once by the
       # explode Job (backend/app/jobs/explode_pst.py), sized to hold an 11+ GB
       # container in memory.
-      - name: Deploy API, worker and explode job (parallel)
+      - name: Deploy API, then worker and explode job (parallel)
         run: |
           IMAGE="${{ steps.image.outputs.image }}"
           SERVICE_URL="${{ steps.url.outputs.url }}"
@@ -154,6 +161,14 @@ jobs:
             --update-env-vars="VIGILIST_CLOUD_RUN_SERVICE_URL=${SERVICE_URL},VIGILIST_CLOUD_TASKS_SERVICE_ACCOUNT=${{ steps.meta.outputs.compute_sa }},VIGILIST_GCP_PROJECT_ID=$PROJECT_ID,VIGILIST_GCP_LOCATION=$REGION,VIGILIST_CLOUD_TASKS_QUEUE=$TASKS_QUEUE" \
             --quiet > "$RUNNER_TEMP/deploy-api.log" 2>&1 &
           API_PID=$!
+          # The API goes first. A new worker under the old API records what a
+          # new layout draws (inline images) where the old API's validation
+          # doesn't look; a new API with the old worker is safe. So the worker
+          # and job deploy only once the API's new revision is live.
+          if ! wait $API_PID; then
+            echo "::error::Deploy of api failed"; cat "$RUNNER_TEMP/deploy-api.log"; exit 1
+          fi
+          echo "::group::deploy api (ok)"; cat "$RUNNER_TEMP/deploy-api.log"; echo "::endgroup::"
 
           # --timeout must match large_ingest_chunk.WORKER_REQUEST_TIMEOUT_S (chunk stale window = it + 300 s).
           # --max-instances must match the queue's --max-concurrent-dispatches (queue step above).
@@ -195,7 +210,7 @@ jobs:
           JOB_PID=$!
 
           FAILED=0
-          for entry in api:$API_PID worker:$WORKER_PID job:$JOB_PID; do
+          for entry in worker:$WORKER_PID job:$JOB_PID; do
             name="${entry%%:*}"
             if wait "${entry#*:}"; then
               echo "::group::deploy $name (ok)"; cat "$RUNNER_TEMP/deploy-$name.log"; echo "::endgroup::"
