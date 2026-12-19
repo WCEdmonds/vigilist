@@ -242,13 +242,27 @@ async def list_production_set_documents(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    """The set's documents in production order: a locked set's by the Bates
+    numbers lock gave them; a draft's in the order lock will number them
+    (families together, by the set's sort key), so a reviewer can step
+    through the proposed production as it will go out."""
     ps = await _load_set(db, user, set_id)
     rows = (await db.execute(
-        select(ProductionSetItem, Document.bates_begin)
+        select(ProductionSetItem, Document.bates_begin, Document.family_id,
+               Document.custodian, Document.date_sent, Document.date_received)
         .join(Document, Document.id == ProductionSetItem.document_id)
         .where(ProductionSetItem.production_set_id == set_id)
         .order_by(ProductionSetItem.sort_order, Document.bates_begin)
     )).all()
+    if ps.status == "draft" and ps.sort_key in SORT_KEYS:
+        by_id = {item.document_id: (item, control, *rest) for item, control, *rest in rows}
+        order = order_members([
+            MemberInfo(document_id=item.document_id, control_number=control or "",
+                       family_id=family_id, custodian=custodian,
+                       doc_date=date_sent or date_received)
+            for item, control, family_id, custodian, date_sent, date_received in rows
+        ], ps.sort_key)
+        rows = [by_id[m.document_id] for m in order]
     return [
         ProductionSetMemberOut(
             document_id=item.document_id, control_number=control,
@@ -256,7 +270,7 @@ async def list_production_set_documents(
             bates_end=item.bates_end, pages=item.pages,
             disposition=item.disposition, designation=item.designation,
         )
-        for item, control in rows
+        for item, control, *_rest in rows
     ]
 
 

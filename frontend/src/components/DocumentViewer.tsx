@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createAnnotation, deleteAnnotation, findSimilar, getDocument, getDocumentDuplicates, getDocumentFamily, getDocumentEntities, getDocumentNav, listAnnotations, summarizeDocument, updateAnnotation } from '../api/client';
-import type { Annotation, DocEntity, DocumentDetail, DocumentTagEntry, DuplicateEntry } from '../types';
+import type { Annotation, DocEntity, DocNavContext, DocumentDetail, DocumentTagEntry, DuplicateEntry } from '../types';
 import DocumentNav from './DocumentNav';
 import ImagePanel from './ImagePanel';
 import NativeViewer, { type MediaPlayerHandle } from './NativeViewer';
@@ -27,6 +27,9 @@ interface Props {
   onSearch?: (query: string) => void;
   onSimilarResults?: (label: string, results: import('../types').SearchResult[]) => void;
   docIds?: string[];
+  /** The ordered list it was opened from (a production set, search results):
+   *  Prev / Next step through it. Without one, through the matter. */
+  navContext?: DocNavContext;
   /** "View all N documents" in the entity panel: open the review list filtered to this entity. */
   onViewEntityDocuments?: (entityId: string, name: string, documentCount: number) => void;
 }
@@ -34,7 +37,8 @@ interface Props {
 type RightTab = 'text' | 'metadata' | 'summary' | 'redactions';
 type CenterTab = 'images' | 'native';
 
-export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery, onSearch, onSimilarResults, docIds, onViewEntityDocuments }: Props) {
+export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery, onSearch, onSimilarResults, docIds: listIds, navContext, onViewEntityDocuments }: Props) {
+  const docIds = navContext?.ids ?? listIds;
   const [doc, setDoc] = useState<DocumentDetail | null>(null);
   const [error, setError] = useState('');
   const [rightTab, setRightTab] = useState<RightTab>('text');
@@ -591,7 +595,7 @@ export default function DocumentViewer({ docId, onNavigate, onBack, searchQuery,
       </div>
 
       {/* Nav bar */}
-      <DocumentNav doc={doc} onNavigate={onNavigate} searchQuery={searchQuery} onTitleChanged={(title) => setDoc(prev => prev ? { ...prev, title } : prev)} docIds={docIds} />
+      <DocumentNav doc={doc} onNavigate={onNavigate} searchQuery={searchQuery} onTitleChanged={(title) => setDoc(prev => prev ? { ...prev, title } : prev)} context={navContext} />
 
       {/* Main content — three-column layout */}
       <div className="viewer-layout viewer-layout-with-drawer">

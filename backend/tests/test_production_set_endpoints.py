@@ -183,13 +183,49 @@ def test_members_list_maps_rows(monkeypatch):
     item = FakeItem(d1, item_id=1)
     db = FakeSession(
         get_objects={("ProductionSet", 1): ps},
-        responders=[("JOIN documents", FakeResult(rows=[(item, "C-001")]))],
+        responders=[("JOIN documents", FakeResult(rows=[(item, "C-001", None, None, None, None)]))],
     )
     out = asyncio.run(rps.list_production_set_documents(set_id=1, db=db, user=FakeUser()))
     assert len(out) == 1
     assert out[0].document_id == d1
     assert out[0].control_number == "C-001"
     assert out[0].bates_begin is None  # draft: not yet assigned
+
+
+def _member_rows(*specs):
+    """(control, family, custodian, day) -> member rows, control order."""
+    from datetime import datetime
+    rows = []
+    for i, (control, family, custodian, day) in enumerate(specs):
+        item = FakeItem(uuid4(), item_id=i + 1)
+        rows.append((item, control, family, custodian,
+                     datetime(2024, 1, day) if day else None, None))
+    return rows
+
+
+def test_a_draft_lists_its_documents_in_the_order_lock_numbers_them(monkeypatch):
+    """By custodian then date, families kept together: a reviewer steps
+    through the proposed production as it will go out."""
+    _patch(monkeypatch)
+    rows = _member_rows(("ACME 000001", "ACME 000001", "Bob", 5),
+                        ("ACME 000001 .0001", "ACME 000001", "Bob", None),
+                        ("ACME 000002", "ACME 000002", "Alice", 9),
+                        ("ACME 000003", None, "Alice", 2))
+    db = FakeSession(get_objects={("ProductionSet", 1): FakePS(sort_key="custodian_date")},
+                     responders=[("JOIN documents", FakeResult(rows=rows))])
+    out = asyncio.run(rps.list_production_set_documents(set_id=1, db=db, user=FakeUser()))
+    assert [m.control_number for m in out] == [
+        "ACME 000003", "ACME 000002", "ACME 000001", "ACME 000001 .0001"]
+
+
+def test_a_locked_set_lists_its_documents_by_the_numbers_lock_gave(monkeypatch):
+    _patch(monkeypatch)
+    rows = _member_rows(("ACME 000002", None, "Alice", 9), ("ACME 000001", None, "Bob", 5))
+    db = FakeSession(get_objects={("ProductionSet", 1): FakePS(status="locked",
+                                                               sort_key="custodian_date")},
+                     responders=[("JOIN documents", FakeResult(rows=rows))])
+    out = asyncio.run(rps.list_production_set_documents(set_id=1, db=db, user=FakeUser()))
+    assert [m.control_number for m in out] == ["ACME 000002", "ACME 000001"]
 
 
 # --- DELETE set -------------------------------------------------------------

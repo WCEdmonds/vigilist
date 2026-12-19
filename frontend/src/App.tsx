@@ -39,7 +39,7 @@ import { useDocColumns } from './hooks/useDocColumns';
 import ColumnPicker from './components/ColumnPicker';
 import { SLIDES } from './onboarding/slides';
 import { detectSearchMode, type SearchMode } from './utils/searchMode';
-import type { BatesCandidate, ChipEntity, DocumentSummary, FolderInfo, ProductionInfo, ReviewBatch, SearchExtras, SearchResult, SearchSort, Tag } from './types';
+import type { BatesCandidate, ChipEntity, DocNavContext, DocumentSummary, FolderInfo, ProductionInfo, ReviewBatch, SearchExtras, SearchResult, SearchSort, Tag } from './types';
 
 const COLOR_MAP: Record<string, string> = {
   green: 'badge-green', red: 'badge-red', yellow: 'badge-yellow',
@@ -60,6 +60,14 @@ interface HomeProps {
 function Home({ production, productions, onSelectProduction, onSwitchProduction, onIngestComplete, onOpenGuide }: HomeProps) {
   const initialUrl = useMemo(() => getInitialUrlState(), []);
   const [viewDocId, setViewDocId] = useState<string | null>(initialUrl.doc ?? null);
+  // A list the viewer was opened to step through (a production set, in
+  // production order): it lasts while the viewer is open.
+  const [reviewContext, setReviewContext] = useState<DocNavContext | null>(null);
+  // The production set open in the builder: kept here, so coming back from
+  // a document opened from it returns to it.
+  const [openSetId, setOpenSetId] = useState<number | 'new' | null>(null);
+  // However the viewer closes, the list it stepped through goes with it.
+  if (viewDocId === null && reviewContext !== null) setReviewContext(null);
   const [searchQuery, setSearchQuery] = useState(initialUrl.q ?? '');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searchTotal, setSearchTotal] = useState(0);
@@ -603,22 +611,35 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   const currentDocIds = hasSearched
     ? searchResults.map(r => r.id)
     : documents.map(d => d.id);
+  // What Prev / Next step through: the list the viewer was opened to review,
+  // else the search results on screen. Without either (the plain document
+  // list), the matter by control number.
+  const navContext: DocNavContext | undefined = reviewContext ?? (hasSearched && searchResults.length > 0
+    ? {
+        ids: currentDocIds,
+        label: searchTotal > searchResults.length
+          ? `Search results (first ${searchResults.length} of ${searchTotal.toLocaleString()})`
+          : 'Search results',
+      }
+    : undefined);
 
   // Document viewer mode
   if (viewDocId) {
+    const closeViewer = () => { setViewDocId(null); setReviewContext(null); };
     return (
       <DocumentViewer
         docId={viewDocId}
         onNavigate={setViewDocId}
-        onBack={() => setViewDocId(null)}
+        onBack={closeViewer}
         searchQuery={searchQuery}
-        onSearch={(q) => { setViewDocId(null); handleSearch(q); }}
+        onSearch={(q) => { closeViewer(); handleSearch(q); }}
         onSimilarResults={(label, results) => {
-          setViewDocId(null);
+          closeViewer();
           showSimilarResults(label, results);
         }}
         docIds={currentDocIds}
-        onViewEntityDocuments={showEntityDocuments}
+        navContext={navContext}
+        onViewEntityDocuments={(...a) => { setReviewContext(null); showEntityDocuments(...a); }}
       />
     );
   }
@@ -836,7 +857,10 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
             tags={allTags}
             selectedIds={selectedIds}
             selectionIsAll={allMatching}
-            onOpenDoc={setViewDocId}
+            onOpenDoc={(id) => { setReviewContext(null); setViewDocId(id); }}
+            onReview={(context, startId) => { setReviewContext(context); setViewDocId(startId); }}
+            openSetId={openSetId}
+            onOpenSetChange={setOpenSetId}
           />
         )}
         <ProductionBrief

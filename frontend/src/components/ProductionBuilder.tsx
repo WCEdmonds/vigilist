@@ -7,7 +7,7 @@ import {
   type ManifestReport, type ProductionSetInfo, type ProductionSetMember,
   type ValidationConflict, type ValidationReport,
 } from '../api/client';
-import type { Tag } from '../types';
+import type { DocNavContext, Tag } from '../types';
 import EmailPageCheck from './EmailPageCheck';
 import PrivilegeLog from './PrivilegeLog';
 
@@ -20,6 +20,11 @@ interface Props {
   selectionIsAll?: boolean;
   existingSets: ProductionSetInfo[];
   onOpenDoc: (id: string) => void;
+  /** Opens the viewer at startId, Prev / Next stepping through the context. */
+  onReview: (context: DocNavContext, startId: string) => void;
+  /** A new set was created: the caller keeps its id, so the builder reopens
+   *  on it (not on an empty create form) after a document is viewed. */
+  onCreated?: (id: number) => void;
   onClose: () => void;
 }
 
@@ -94,13 +99,66 @@ function InfoCallout({ kind, items, summary, onOpenDoc }: {
   );
 }
 
+/** The set's documents in production order; a control number opens the
+ *  viewer there, stepping through the set. */
+function MembersTable({ members, draft, leftOut, spotCheck, busy, onOpen, onSpotCheck }: {
+  members: ProductionSetMember[];
+  draft: boolean;
+  leftOut: Set<string>;
+  spotCheck: boolean;
+  busy: boolean;
+  onOpen: (id: string) => void;
+  onSpotCheck: (m: ProductionSetMember) => void;
+}) {
+  // Position in the production, counting only what lock keeps.
+  const shown = members.slice(0, 100);
+  const position = shown.reduce<number[]>(
+    (acc, m) => [...acc, (acc.length ? acc[acc.length - 1] : 0) + (leftOut.has(m.document_id) ? 0 : 1)], []);
+  return (
+    <div className="pb-members">
+      <table className="pb-members-table">
+        <thead>
+          <tr>
+            <th scope="col">{draft ? '#' : 'Bates'}</th>
+            <th scope="col">Control no.</th>
+            {!draft && <th scope="col">Disposition</th>}
+            {!draft && <th scope="col">Pages</th>}
+            {spotCheck && <th scope="col"><span className="visually-hidden">Spot check</span></th>}
+          </tr>
+        </thead>
+        <tbody>
+          {shown.map((m, i) => {
+            const out = leftOut.has(m.document_id);
+            return (
+              <tr key={m.document_id} className={out ? 'pb-member-out' : undefined}>
+                <td className="pb-mono">{draft ? (out ? '—' : position[i]) : m.bates_begin}</td>
+                <td>
+                  <button type="button" className="pb-doc-link" onClick={() => onOpen(m.document_id)}>
+                    {m.control_number}
+                  </button>
+                  {out && <span className="pb-member-note">left out at lock (shown inside its email)</span>}
+                </td>
+                {!draft && <td>{m.disposition}</td>}
+                {!draft && <td>{m.pages}</td>}
+                {spotCheck && (
+                  <td><button type="button" className="btn btn-ghost btn-xs" disabled={busy} onClick={() => onSpotCheck(m)}>PDF</button></td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // The customer's pair: some documents Confidential, some AEO, some both.
 const STANDARD_DESIGNATIONS = [
   { name: 'Confidential', designation: 'CONFIDENTIAL', color: 'yellow' },
   { name: "Attorneys' Eyes Only", designation: "ATTORNEYS' EYES ONLY", color: 'red' },
 ];
 
-export default function ProductionBuilder({ productionId, setId, tags, selectedIds, selectionIsAll, existingSets, onOpenDoc, onClose }: Props) {
+export default function ProductionBuilder({ productionId, setId, tags, selectedIds, selectionIsAll, existingSets, onOpenDoc: openPlain, onReview, onCreated, onClose }: Props) {
   const [set, setSet] = useState<ProductionSetInfo | null>(null);
   const [members, setMembers] = useState<ProductionSetMember[]>([]);
   const [validation, setValidation] = useState<ValidationReport | null>(null);
@@ -220,6 +278,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
       omit_inline_attachments: omitInline,
     });
     setSet(s);
+    onCreated?.(s.id);
     setValidation({ qc_pending: [], privilege_produce: [], no_images: [], received_document: [],
                     needs_pages: [], redactions_overridden: [], attachment_names_redacted: [],
                     inline_withheld: [], inline_designation: [], auto_native: [],
@@ -319,6 +378,41 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     if (!currentSetId) return;
     startDownload((await getProducedPdfLink(currentSetId, m.document_id)).url);
   });
+
+  // Review in production order: the members as the server lists them (a
+  // draft in the order lock will number it), less what lock will leave out.
+  const draft = set?.status === 'draft';
+  const leftOut = new Set(draft && set?.omit_inline_attachments
+    ? (validation?.inline_omitted ?? []).map(c => c.document_id) : []);
+  const reviewMembers = members.filter(m => !leftOut.has(m.document_id));
+  const startReview = (startId?: string) => {
+    if (!set || reviewMembers.length === 0) return;
+    const marks: Record<string, string> = {};
+    if (!draft) {
+      for (const m of reviewMembers) {
+        if (m.bates_begin) {
+          marks[m.document_id] = m.bates_end && m.bates_end !== m.bates_begin
+            ? `${m.bates_begin}–${m.bates_end}` : m.bates_begin;
+        }
+      }
+    }
+    onReview({
+      ids: reviewMembers.map(m => m.document_id),
+      label: draft ? `Proposed production “${set.name}”` : `Production “${set.name}”`,
+      marks,
+    }, startId ?? reviewMembers[0].document_id);
+  };
+  // A document of the set opens in the set's order, wherever it's listed here.
+  const onOpenDoc = (id: string) => {
+    if (reviewMembers.some(m => m.document_id === id)) startReview(id);
+    else openPlain(id);
+  };
+  const reviewButton = reviewMembers.length > 0 && (
+    <button type="button" className="btn btn-secondary btn-sm" onClick={() => startReview()}
+      title="Opens the first document; Prev and Next step through the set in production order">
+      Review in production order
+    </button>
+  );
 
   const conflictEntries: [string, ValidationConflict[]][] = validation
     ? (Object.entries(validation).filter(([k, v]) => !INFORMATIONAL.has(k) && Array.isArray(v) && v.length > 0) as [string, ValidationConflict[]][])
@@ -613,6 +707,19 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   <label className="pb-check"><input type="checkbox" checked={excludeReceived} onChange={e => setExcludeReceived(e.target.checked)} /> Exclude received documents</label>
                 </fieldset>
                 {lastAdd && <p className="sf-note" role="status">{lastAdd}</p>}
+                {reviewButton && (
+                  <div className="pb-review-row">
+                    {reviewButton}
+                    <span className="sf-note">
+                      In the order lock will number them{leftOut.size > 0 && `, without the ${plural(leftOut.size, 'small inline image')} left out at lock`}.
+                      {members.length > 100 && ` First 100 of ${members.length} listed below.`}
+                    </span>
+                  </div>
+                )}
+                {members.length > 0 && (
+                  <MembersTable members={members} draft leftOut={leftOut} spotCheck={false}
+                    busy={busy} onOpen={onOpenDoc} onSpotCheck={handleSpotCheck} />
+                )}
               </section>
 
               <section className="sf-section" aria-labelledby="pb-val-title">
@@ -680,15 +787,15 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                     </label>
                   </div>
                 )}
+                {set.omit_inline_attachments && (
+                  <p className="sf-note">
+                    Emails prepared before inline images were drawn keep their images as pages of their own until re-prepared: run Check email pages below before locking.
+                  </p>
+                )}
               </section>
 
               {/* Before lock is where a new set's emails get fresh pages: a
                   re-prepared email joins "needs pages" until its job is done. */}
-              {set.omit_inline_attachments && (
-                <p className="sf-note">
-                  Emails prepared before inline images were drawn keep their images as pages of their own until re-prepared: run Check email pages below before locking.
-                </p>
-              )}
               <EmailPageCheck setId={set.id} name={set.name} prefix={set.prefix} draft
                 batesBegin={null} onOpenDoc={onOpenDoc}
                 onReprepared={() => getProductionSetValidation(set.id).then(setValidation)
@@ -822,33 +929,11 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                 <div className="sf-head">
                   <h3 className="sf-title" id="pb-members-title">Documents</h3>
                   {members.length > 100 && <span className="pb-count">first 100 of {members.length}</span>}
+                  {reviewButton}
                 </div>
-                <div className="pb-members">
-                  <table className="pb-members-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Bates</th>
-                        <th scope="col">Control no.</th>
-                        <th scope="col">Disposition</th>
-                        <th scope="col">Pages</th>
-                        {set.render_status === 'rendered' && <th scope="col"><span className="visually-hidden">Spot check</span></th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {members.slice(0, 100).map(m => (
-                        <tr key={m.document_id}>
-                          <td className="pb-mono">{m.bates_begin}</td>
-                          <td>{m.control_number}</td>
-                          <td>{m.disposition}</td>
-                          <td>{m.pages}</td>
-                          {set.render_status === 'rendered' && (
-                            <td><button type="button" className="btn btn-ghost btn-xs" disabled={busy} onClick={() => handleSpotCheck(m)}>PDF</button></td>
-                          )}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <MembersTable members={members} draft={false} leftOut={leftOut}
+                  spotCheck={set.render_status === 'rendered'} busy={busy}
+                  onOpen={onOpenDoc} onSpotCheck={handleSpotCheck} />
               </section>
             )}
           </div>

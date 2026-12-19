@@ -56,6 +56,23 @@
   font-style: italic;
 }
 
+.doc-nav .doc-nav-context {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-primary-50);
+  color: var(--color-primary-800);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.doc-nav .doc-nav-context-out {
+  background: var(--color-warning-100);
+  color: var(--color-warning-600);
+}
+
 .doc-nav .jump-bates {
   margin-left: auto;
   display: flex;
@@ -1864,6 +1881,23 @@ button.filter-chip .remove,
 }
 .pb-members-table tr:last-child td {
   border-bottom: none;
+}
+.pb-members-table .pb-member-out td {
+  color: var(--color-neutral-400);
+}
+.pb-members-table .pb-member-note {
+  margin-left: var(--space-2);
+  font-style: italic;
+}
+.pb-review-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+}
+.pb-review-row .sf-note {
+  margin: 0;
 }
 
 /* Locked: the email page check, a column of status, results and actions. */
