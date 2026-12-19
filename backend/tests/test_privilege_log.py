@@ -270,3 +270,78 @@ def test_log_rows_without_overrides_have_none():
     r = asyncio.run(build_privilege_log_rows(db, 1))[0]
     assert r["disposition_override"] is None and r["description_override"] is None
     assert r["generated_description"] == r["description"]
+
+
+# ── Production-set privilege log ─────────────────────────────────────────────
+# The log served with one production: its withheld/redacted members only,
+# keyed by the produced Bates numbers, true to what the lock actually produced.
+
+import csv
+import io
+
+from app.services.privilege_log import build_set_privilege_log_rows, privilege_log_csv
+
+
+class FakeSet:
+    id = 6
+    production_id = 1
+    prefix = "LOOKON"
+
+
+class FakeItem:
+    def __init__(self, document_id, disposition=None, bates=None, sort_order=None):
+        self.document_id = document_id
+        self.disposition = disposition
+        self.bates_begin = bates
+        self.bates_end = bates
+        self.sort_order = sort_order
+
+
+def _set_db(items, tagged_rows, docs):
+    db = _log_db(tagged_rows, [], docs)
+    db.responders.insert(0, ("FROM production_set_items", FakeResult(items=list(items))))
+    return db
+
+
+def test_set_log_keeps_what_the_lock_withheld_even_if_the_tag_was_removed():
+    a, b = uuid4(), uuid4()
+    docs = [FakeDoc(a, bates_begin="LOM 000001 -0002"), FakeDoc(b, bates_begin="LOM 000001 -0001")]
+    items = [FakeItem(a, "withhold", "LOOKON000642", 2), FakeItem(b, "withhold", "LOOKON000641", 1)]
+    rows = asyncio.run(build_set_privilege_log_rows(_set_db(items, [], docs), FakeSet()))
+    assert [r["produced_bates_begin"] for r in rows] == ["LOOKON000641", "LOOKON000642"]  # produced order
+    assert all(r["disposition"] == "withhold" for r in rows)
+    assert rows[0]["bates_begin"] == "LOM 000001 -0001"  # control number kept alongside
+
+
+def test_set_log_leaves_off_a_document_produced_in_full_even_if_tagged_later():
+    a = uuid4()
+    items = [FakeItem(a, "produce", "LOOKON000641", 1)]
+    rows = asyncio.run(build_set_privilege_log_rows(
+        _set_db(items, [(a, "Attorney-Client")], [FakeDoc(a)]), FakeSet()))
+    assert rows == []
+
+
+def test_draft_set_derives_from_tags_and_has_no_produced_numbers_yet():
+    a = uuid4()
+    rows = asyncio.run(build_set_privilege_log_rows(
+        _set_db([FakeItem(a)], [(a, "Attorney-Client")], [FakeDoc(a)]), FakeSet()))
+    assert len(rows) == 1
+    assert rows[0]["disposition"] == "withhold"
+    assert rows[0]["produced_bates_begin"] is None
+
+
+def test_empty_set_has_an_empty_log():
+    assert asyncio.run(build_set_privilege_log_rows(_set_db([], [], []), FakeSet())) == []
+
+
+def test_set_csv_uses_produced_numbers_with_the_control_number_alongside():
+    row = {"bates_begin": "LOM 000001 -0001", "bates_end": "LOM 000001 -0001",
+           "produced_bates_begin": "LOOKON000641", "produced_bates_end": "LOOKON000641",
+           "doc_date": "2023-01-04", "custodian": "J. Doe", "author": "a@x.com",
+           "recipients": "b@x.com", "file_type": "email", "disposition": "withhold",
+           "basis": ["Attorney-Client"], "description": "Email withheld.", "qc_status": "not_applicable"}
+    produced = list(csv.reader(io.StringIO(privilege_log_csv([row], produced=True))))
+    assert produced[0][0] == "Bates Begin" and produced[0][-1] == "Control Number"
+    assert produced[1][0] == "LOOKON000641" and produced[1][-1] == "LOM 000001 -0001"
+    matter = list(csv.reader(io.StringIO(privilege_log_csv([row]))))
+    assert matter[0][-1] == "Redaction QC" and matter[1][0] == "LOM 000001 -0001"

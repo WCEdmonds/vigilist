@@ -18,7 +18,7 @@ from app.models import Document, DocumentTag, Note, User
 from app.routers.auth import get_current_user
 from app.dependencies import get_accessible_production_ids
 from app.services.metadata_report import METADATA_HEADERS, metadata_row
-from app.services.privilege_log import build_privilege_log_rows
+from app.services.privilege_log import build_privilege_log_rows, privilege_log_csv
 from app.services.search import mentions_entity, require_entity_in_scope
 from app.services.sql_arrays import ids_match
 
@@ -197,21 +197,8 @@ async def export_privilege_log_csv(
 
     rows = await build_privilege_log_rows(db, production_id)
 
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["Bates Begin", "Bates End", "Date", "Custodian", "Author",
-                     "Recipients", "Doc Type", "Disposition", "Privilege Basis",
-                     "Description", "Redaction QC"])
-    for r in rows:
-        writer.writerow([
-            r["bates_begin"], r["bates_end"], r["doc_date"] or "",
-            r["custodian"] or "", r["author"] or "", r["recipients"] or "",
-            r["file_type"] or "", r["disposition"], "; ".join(r["basis"]),
-            r["description"], r["qc_status"],
-        ])
-
     return Response(
-        content=output.getvalue(),
+        content=privilege_log_csv(rows),
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=privilege_log.csv"},
     )

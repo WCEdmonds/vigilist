@@ -896,4 +896,8 @@ export interface PrivilegeLogRow {
   disposition_override: PrivilegeDisposition | null;
   description_override: string | null;
   qc_status: string;
+  /** Production-set log only: the Bates numbers it was produced under
+   *  (null before the set is locked). bates_begin is then the control number. */
+  produced_bates_begin?: string | null;
+  produced_bates_end?: string | null;
 }
