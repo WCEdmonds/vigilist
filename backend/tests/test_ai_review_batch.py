@@ -108,10 +108,31 @@ def test_an_unusable_answer_goes_to_the_review_category_at_zero(message):
     assert out["decision"] == "needs_review" and out["confidence"] == 0
 
 
-def test_fallback_category_prefers_needs_review_then_a_review_name_then_the_first():
+def test_fallback_category_is_a_review_category_never_a_decision():
     assert arb.fallback_category(CATS) == "needs_review"
     assert arb.fallback_category([{"name": "hot"}, {"name": "for_review"}]) == "for_review"
-    assert arb.fallback_category([{"name": "hot"}, {"name": "cold"}]) == "hot"
+    # Never the first (usually weightiest) category, e.g. privileged.
+    assert arb.fallback_category([{"name": "privileged"}, {"name": "cold"}]) == "needs_review"
+
+
+def test_runs_are_queued_in_chunks_and_their_documents_are_in_flight():
+    import uuid
+    project = SimpleNamespace(batches=[{"id": "b0", "state": "applied", "doc_ids": []}],
+                              prompt_versions=[{}, {}])
+    ids = [uuid.uuid4() for _ in range(arb.BATCH_MAX_REQUESTS + 5)]
+    assert arb.enqueue(project, ids, arb.KIND_FULL) == 2
+    queued = [b for b in project.batches if b["state"] == "queued"]
+    assert [b["count"] for b in queued] == [arb.BATCH_MAX_REQUESTS, 5]
+    assert all(b["id"] is None and b["prompt_version"] == 2 and b["key"] for b in queued)
+    assert len(arb.pending_batches(project)) == 2
+    assert arb.in_flight_doc_ids(project) == set(ids)
+
+
+def test_a_category_named_like_a_seeded_tag_lands_on_that_tag():
+    from app.services.review_tags import CATEGORY_TAG_MAP
+    assert CATEGORY_TAG_MAP["privileged"] == ("Privileged", "privilege")
+    assert CATEGORY_TAG_MAP["responsive"] == ("Responsive", "responsiveness")
+    assert CATEGORY_TAG_MAP["not_responsive"] == ("Not Responsive", "responsiveness")
 
 
 def test_truncated_results_are_held_below_acceptance_thresholds():
@@ -170,7 +191,8 @@ def test_bad_categories_are_refused(cats):
 def test_categories_keep_their_order_and_tags_usable_in_the_matter():
     cats = [{"name": "first", "tag_ids": [5, 5, 6]}, {"name": "second", "color": "red"}]
     out = asyncio.run(rr._validated_categories(_Session([5, 6]), 1, cats))
-    assert [c["name"] for c in out] == ["first", "second"]
+    # A review category is added last when none is given.
+    assert [c["name"] for c in out] == ["first", "second", "needs_review"]
     assert out[0]["tag_ids"] == [5, 6] and "tag_ids" not in out[1]
     with pytest.raises(HTTPException):
         asyncio.run(rr._validated_categories(_Session([5]), 1, cats))

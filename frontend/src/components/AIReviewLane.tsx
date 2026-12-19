@@ -254,6 +254,18 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
       setStalledProjectId(null);
       setActiveProject(prev => prev && prev.id === projectId ? { ...prev, status: 'running' } : prev);
     } catch (e) {
+      // The request may have been cut off while the run did start: pick up
+      // whatever the server now says before reporting a failure.
+      try {
+        const updated = await listReviewProjects(productionId);
+        setProjects(updated);
+        const fresh = updated.find(p => p.id === projectId);
+        if (fresh && PROCESSING_STATUSES.includes(fresh.status)) {
+          setStalledProjectId(null);
+          setActiveProject(prev => prev && prev.id === projectId ? { ...prev, ...fresh } : prev);
+          return;
+        }
+      } catch { /* fall through to the error */ }
       showToast(`Could not start the review: ${e instanceof Error ? e.message : 'unknown error'}`, 'error');
     } finally {
       setStartingRun(false);
@@ -521,7 +533,8 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
                     {activeProject.model && ` · Model: ${activeProject.model}`}
                   </div>
                 </div>
-                {activeProject.status === 'reviewing_sample' && (
+                {(activeProject.status === 'reviewing_sample'
+                  || (activeProject.scope && activeProject.status === 'sampling')) && (
                   <button className="btn btn-primary btn-sm" onClick={handleRunFull} disabled={startingRun}>
                     {startingRun ? 'Starting…' : activeProject.scope ? 'Run Full Review' : 'Run Full Corpus'}
                   </button>

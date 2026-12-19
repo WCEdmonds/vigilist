@@ -20,6 +20,11 @@ CATEGORY_TAG_MAP: dict[str, tuple[str, str]] = {
     "not_relevant": ("Not Responsive", "responsiveness"),
     "needs_review": ("Needs Review", "responsiveness"),
     "key_document": ("Key Document", "issues"),
+    # Category names that say what the seeded tags say, so a category without
+    # chosen tags still lands on the real tag, never a look-alike custom one.
+    "responsive": ("Responsive", "responsiveness"),
+    "not_responsive": ("Not Responsive", "responsiveness"),
+    "privileged": ("Privileged", "privilege"),
 }
 
 
@@ -111,8 +116,8 @@ async def _switch_out(db, doc_id, keep: list[Tag], existing_pairs: set | None,
                 select(Tag.id, Tag.category).where(Tag.category.in_(EXCLUSIVE_CATEGORIES))
             )).all())
         cat_of = tag_cache["_tag_categories"]
-        drop = [tid for (d, tid) in existing_pairs
-                if d == doc_id and tid not in keep_ids and cat_of.get(tid) in cats]
+        drop = [tid for tid, cat in cat_of.items()
+                if cat in cats and tid not in keep_ids and (doc_id, tid) in existing_pairs]
     else:
         drop = list((await db.execute(
             select(DocumentTag.tag_id).join(Tag, Tag.id == DocumentTag.tag_id).where(
