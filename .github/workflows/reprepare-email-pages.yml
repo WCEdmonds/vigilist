@@ -40,8 +40,8 @@ jobs:
       - name: Install
         run: |
           pip install -q "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.30" "pydantic-settings>=2.7" \
-            "pgvector>=0.3"
-      - name: Privilege-log date fields, counts only (read-only)
+            "pgvector>=0.3" "google-cloud-storage>=2.18"
+      - name: Date-gap reach and source PSTs, counts only (read-only)
         working-directory: backend
         run: |
           set -euo pipefail
@@ -56,4 +56,4 @@ jobs:
                        + "export \(.name)=\(.value | @sh)"' > "$ENV_FILE"
           grep -q '^export VIGILIST_DATABASE_URL=' "$ENV_FILE" || { echo "::error::no database URL"; exit 1; }
           source "$ENV_FILE"
-          python scripts/privlog_dates_diag.py "$PRODUCTION_SET_ID"
+          python scripts/date_gap_diag.py "$PRODUCTION_SET_ID"
