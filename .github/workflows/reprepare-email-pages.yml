@@ -1,0 +1,61 @@
+# One-off maintenance (WRITES): re-prepare the bloated email pages of one
+# locked, packaged production set. Runs only on pushes to this branch, never on
+# main; delete the branch once it has run. The repository is public: the job
+# prints counts only. The script stops without writing unless every check
+# passes, including the exact number of affected emails.
+# See backend/scripts/reprepare_set_email_pages.py.
+name: Re-prepare email pages (one-off)
+
+on:
+  push:
+    branches:
+      - claude/reprepare-email-pages-k7v2
+
+concurrency:
+  group: reprepare-email-pages
+  cancel-in-progress: false
+
+jobs:
+  reprepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      PROJECT_ID: ediscover
+      REGION: us-central1
+      SERVICE_NAME: vigilist-api
+      PRODUCTION_SET_ID: '6'
+      EXPECTED_EMAILS: '179'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+      - name: Install
+        run: |
+          pip install -q "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.30" "pydantic-settings>=2.7" \
+            "pgvector>=0.3" "pymupdf>=1.24" "numpy>=2.0" "google-cloud-tasks>=2.16"
+      - name: Re-prepare (no writes unless every check passes)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          # The API service's configuration (database, Cloud Tasks); values are
+          # masked and never echoed, and the file is removed however this exits.
+          ENV_FILE="$RUNNER_TEMP/api-env.sh"
+          trap 'rm -f "$ENV_FILE"' EXIT
+          gcloud run services describe $SERVICE_NAME --region=$REGION --project=$PROJECT_ID --format=json \
+            | jq -r '.spec.template.spec.containers[0].env[]?
+                     | select(.value != null) | select(.name | startswith("VIGILIST_"))
+                     | (if (.value | length) >= 12 then "echo ::add-mask::\(.value | @sh)\n" else "" end)
+                       + "export \(.name)=\(.value | @sh)"' > "$ENV_FILE"
+          grep -q '^export VIGILIST_DATABASE_URL=' "$ENV_FILE" || { echo "::error::no database URL"; exit 1; }
+          source "$ENV_FILE"
+          python scripts/reprepare_set_email_pages.py "$PRODUCTION_SET_ID" "$EXPECTED_EMAILS"
