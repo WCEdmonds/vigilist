@@ -1,17 +1,22 @@
 """AI Review Workflow endpoints."""
 
 import asyncio
+import csv
+import io
 import logging
 import random
 import re
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import undefer
 
 from app.database import get_db
 from app.dependencies import ROLE_RANK, get_user_role_for_production
-from app.models import Document, Production, User
+from app.models import Document, Production, Tag, User
 from app.models_review import AIReviewResult, ReviewProject
 from app.routers.auth import get_current_user
 from app.schemas_review import (
@@ -19,9 +24,12 @@ from app.schemas_review import (
     ReviewProjectCreate, ReviewProjectOut, ReviewProjectUpdate,
 )
 from app.services.sql_arrays import ids_match
+from app.services import ai_review_batch as arb
 from app.services.ai_review import DEFAULT_CATEGORIES
 from app.services.audit import log_action
+from app.services.review_scope import resolve_scope
 from app.services.review_tags import apply_decision_tag
+from app.services.tag_scope import tags_visible_in
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/review", tags=["review"])
@@ -35,6 +43,55 @@ EST_OUTPUT_TOKENS_PER_DOC = 300
 
 # A decision is either a plain "agree" or an "override_<category>" pick.
 _DECISION_PATTERN = re.compile(r"^override_[a-z0-9_]+$", re.IGNORECASE)
+# Category names are stored in AIReviewResult.ai_decision (String(20)).
+_CATEGORY_NAME = re.compile(r"^[a-z][a-z0-9_]{0,19}$")
+_RESULTS_PENDING = "Results from the last run are still coming in; try again once they have arrived"
+
+
+async def _validated_categories(db, production_id: int, categories: list[dict]) -> list[dict]:
+    """Category names short identifiers, unique; tag_ids tags usable in the
+    matter. Order is kept: it is the precedence the AI applies."""
+    if len(categories) < 2:
+        raise HTTPException(status_code=400, detail="A review needs at least two categories")
+    out, seen, wanted = [], set(), set()
+    for cat in categories:
+        name = str(cat.get("name") or "").strip()
+        if not _CATEGORY_NAME.match(name):
+            raise HTTPException(status_code=400, detail=(
+                f"Category name '{name[:40]}' must be lowercase letters, digits and underscores, "
+                "start with a letter, and be at most 20 characters"))
+        if name in seen:
+            raise HTTPException(status_code=400, detail=f"Category '{name}' is listed twice")
+        seen.add(name)
+        try:
+            tag_ids = [int(t) for t in (cat.get("tag_ids") or [])]
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Category '{name}' has an invalid tag list")
+        wanted.update(tag_ids)
+        item = {"name": name, "color": cat.get("color") or "gray",
+                "description": str(cat.get("description") or "")}
+        if tag_ids:
+            item["tag_ids"] = list(dict.fromkeys(tag_ids))
+        out.append(item)
+    if wanted:
+        usable = set((await db.execute(
+            select(Tag.id).where(Tag.id.in_(wanted), tags_visible_in([production_id]))
+        )).scalars())
+        if wanted - usable:
+            raise HTTPException(status_code=400, detail="A category maps to a tag not available in this matter")
+    return out
+
+
+async def _locked_project(db, production_id: int, project_id: int) -> ReviewProject:
+    """The project row, locked for this transaction, fresh from the database."""
+    project = (await db.execute(
+        select(ReviewProject).where(ReviewProject.id == project_id)
+        .options(undefer(ReviewProject.scope_document_ids))
+        .with_for_update().execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if not project or project.production_id != production_id:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
 
 
 # ── Project CRUD ──
@@ -90,20 +147,38 @@ async def create_project(
             .values(is_primary=False)
         )
 
+    categories = (await _validated_categories(db, production_id, body.categories)
+                  if body.categories else DEFAULT_CATEGORIES)
+    scope, scope_ids = None, None
+    if body.scope is not None:
+        scope, scope_ids = await resolve_scope(db, user, production_id, body.scope)
+
     project = ReviewProject(
         production_id=production_id,
         name=body.name,
         prompt_text=body.prompt_text,
-        categories=body.categories if body.categories else DEFAULT_CATEGORIES,
-        prompt_versions=[{"version": 1, "text": body.prompt_text, "created_at": str(func.now())}],
+        categories=categories,
+        prompt_versions=[{"version": 1, "text": body.prompt_text,
+                          "created_at": datetime.now(timezone.utc).isoformat(), "created_by": user.id}],
         sample_size=body.sample_size,
         agreement_threshold=body.agreement_threshold,
         is_primary=is_primary,
         created_by=user.id,
+        scope=scope,
+        scope_document_ids=scope_ids,
+        total_documents=len(scope_ids) if scope_ids else 0,
+        batches=[],
     )
     db.add(project)
     await db.flush()  # Flush to get the ID
 
+    await log_action(
+        db, user, "review_project_created", "review_project", str(project.id),
+        production_id=production_id,
+        details={"scope": (scope or {}).get("kind", "matter"),
+                 "document_count": len(scope_ids) if scope_ids else None,
+                 "categories": [c["name"] for c in categories]},
+    )
     await db.commit()
     await db.refresh(project)
     return await _project_out(db, project)
@@ -132,16 +207,24 @@ async def update_project(
     if body.agreement_threshold is not None:
         project.agreement_threshold = body.agreement_threshold
     if body.prompt_text is not None and body.prompt_text != project.prompt_text:
-        # Version the prompt
-        versions = project.prompt_versions or []
-        from datetime import datetime
+        if arb.pending_batches(project):
+            await arb.apply_finished_batches(db, project_id)  # settle any that have ended
+            await db.refresh(project)
+        if arb.pending_batches(project):
+            raise HTTPException(status_code=409, detail=_RESULTS_PENDING)
+        # Version the prompt. A new list: changing the stored one in place is
+        # not seen as a change, and the new version would never be saved.
+        versions = list(project.prompt_versions or [])
         versions.append({
             "version": len(versions) + 1,
             "text": body.prompt_text,
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_by": user.id,
         })
         project.prompt_text = body.prompt_text
         project.prompt_versions = versions
+        await log_action(db, user, "review_criteria_changed", "review_project", str(project.id),
+                         production_id=production_id, details={"version": len(versions)})
 
     # Handle is_primary update
     if body.is_primary is True:
@@ -176,6 +259,9 @@ async def delete_project(
         raise HTTPException(status_code=403, detail="Manager or higher role required")
 
     was_primary = project.is_primary
+    await arb.cancel_pending(project)
+    await log_action(db, user, "review_project_deleted", "review_project", str(project.id),
+                     production_id=production_id, details={"name": project.name})
     await db.delete(project)
     await db.flush()
 
@@ -315,6 +401,9 @@ async def run_sample(
     if ROLE_RANK.get(role, 0) < ROLE_RANK["manager"]:
         raise HTTPException(status_code=403, detail="Manager or higher role required")
 
+    if project.scope is not None:
+        return await _scoped_sample(db, user, production_id, project_id)
+
     # Use embedding-based diverse sampling (falls back to random if no embeddings)
     from app.services.sampling import select_diverse_sample
     sample_ids = await select_diverse_sample(db, production_id, project.sample_size)
@@ -363,6 +452,9 @@ async def run_full(
     if ROLE_RANK.get(role, 0) < ROLE_RANK["manager"]:
         raise HTTPException(status_code=403, detail="Manager or higher role required")
 
+    if project.scope is not None:
+        return await _scoped_run(db, user, production_id, project_id)
+
     # Get docs not yet classified for this project
     already_done = select(AIReviewResult.document_id).where(AIReviewResult.project_id == project_id)
     result = await db.execute(
@@ -405,6 +497,11 @@ async def pause_run(
     if ROLE_RANK.get(role, 0) < ROLE_RANK["manager"]:
         raise HTTPException(status_code=403, detail="Manager or higher role required")
 
+    if project.scope is not None:
+        project = await _locked_project(db, production_id, project_id)
+        canceled = await arb.cancel_pending(project)
+        await log_action(db, user, "review_paused", "review_project", str(project.id),
+                         production_id=production_id, details={"batches_canceled": canceled})
     project.status = "paused"
     await db.commit()
     return {"status": "paused"}
@@ -448,14 +545,15 @@ async def list_results(
     total = (await db.execute(count_q)).scalar() or 0
 
     # Sort
+    # Each order ends on the id so pages never overlap or skip rows.
     if sort == "confidence_asc":
-        query = query.order_by(AIReviewResult.confidence_score.asc())
+        query = query.order_by(AIReviewResult.confidence_score.asc(), AIReviewResult.id)
     elif sort == "confidence_desc":
-        query = query.order_by(AIReviewResult.confidence_score.desc())
+        query = query.order_by(AIReviewResult.confidence_score.desc(), AIReviewResult.id)
     elif sort == "decision":
-        query = query.order_by(AIReviewResult.ai_decision)
+        query = query.order_by(AIReviewResult.ai_decision, AIReviewResult.id)
     else:
-        query = query.order_by(AIReviewResult.created_at.desc())
+        query = query.order_by(AIReviewResult.created_at.desc(), AIReviewResult.id.desc())
 
     query = query.offset((page - 1) * per_page).limit(per_page)
     rows = (await db.execute(query)).all()
@@ -556,14 +654,18 @@ async def bulk_accept(
     if ROLE_RANK.get(role, 0) < ROLE_RANK["manager"]:
         raise HTTPException(status_code=403, detail="Manager or higher role required")
 
-    result = await db.execute(
+    # Never bulk-accept the review category: those are left for an attorney.
+    review_category = arb.fallback_category(project.categories or DEFAULT_CATEGORIES)
+    query = (
         select(AIReviewResult)
         .where(AIReviewResult.project_id == project_id)
         .where(AIReviewResult.attorney_decision.is_(None))
         .where(AIReviewResult.confidence_score >= body.min_confidence)
-        .where(AIReviewResult.ai_decision != "needs_review")
+        .where(AIReviewResult.ai_decision.notin_({"needs_review", review_category}))
     )
-    results = result.scalars().all()
+    if body.decision:
+        query = query.where(AIReviewResult.ai_decision == body.decision)
+    results = (await db.execute(query.order_by(AIReviewResult.id))).scalars().all()
 
     # Prefetch existing (document_id, tag_id) pairs for candidate docs
     doc_ids = [r.document_id for r in results]
@@ -592,7 +694,7 @@ async def bulk_accept(
     await log_action(
         db, user, "ai_suggestions_bulk_accepted", "review_project", str(project_id),
         production_id=production_id,
-        details={"count": count, "min_confidence": body.min_confidence},
+        details={"count": count, "min_confidence": body.min_confidence, "decision": body.decision},
     )
 
     await db.commit()
@@ -614,12 +716,165 @@ async def get_project_status(
 
     await get_user_role_for_production(db, user, production_id)
 
+    # Scoped projects classify through batches: each poll applies any that
+    # have ended (one request at a time; a busy project is simply skipped).
+    if project.scope is not None and arb.pending_batches(project):
+        try:
+            await arb.apply_finished_batches(db, project_id)
+        except Exception:
+            logger.exception("Review project %s: applying batch results failed", project_id)
+            await db.rollback()
+        await db.refresh(project)
+
     return {
         "status": project.status,
         "total_documents": project.total_documents,
         "processed_documents": project.processed_documents,
         "total_cost_tokens": project.total_cost_tokens,
+        "pending_batches": len(arb.pending_batches(project)),
     }
+
+
+@router.get("/projects/{production_id}/{project_id}/estimate")
+async def get_project_estimate(
+    production_id: int,
+    project_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Rough cost of classifying the project's documents not yet classified."""
+    project = await db.get(ReviewProject, project_id, options=[undefer(ReviewProject.scope_document_ids)])
+    if not project or project.production_id != production_id:
+        raise HTTPException(status_code=404, detail="Project not found")
+    await get_user_role_for_production(db, user, production_id)
+    if project.scope is None:
+        est = await get_classification_estimate(production_id, db=db, user=user)
+        return {"doc_count": est["doc_count"], "no_text": 0, "est_usd": est["est_usd"],
+                "model": "legacy"}
+    return await arb.estimate(db, project)
+
+
+@router.get("/projects/{production_id}/{project_id}/results.csv")
+async def export_results_csv(
+    production_id: int,
+    project_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Every result of the project, in document-number order: the AI's call,
+    its reasons, and the attorney's decision. Internal work product."""
+    project = await db.get(ReviewProject, project_id)
+    if not project or project.production_id != production_id:
+        raise HTTPException(status_code=404, detail="Project not found")
+    await get_user_role_for_production(db, user, production_id)
+    rows = (await db.execute(
+        select(AIReviewResult, Document.bates_begin, Document.family_id, Document.file_name,
+               Document.email_subject)
+        .join(Document, Document.id == AIReviewResult.document_id)
+        .where(AIReviewResult.project_id == project_id)
+        .order_by(Document.bates_begin, AIReviewResult.id)
+    )).all()
+    buf = io.StringIO()
+    out = csv.writer(buf)
+    out.writerow(["Document number", "Family", "File name", "Subject", "AI decision", "Confidence",
+                  "Reasoning", "Key excerpts", "Considerations", "Attorney decision",
+                  "Attorney note", "Sample", "Criteria version", "Model"])
+    for r, bates, family, file_name, subject in rows:
+        excerpts = " | ".join(str(e.get("text", "")) for e in (r.key_excerpts or []) if isinstance(e, dict))
+        out.writerow([_csv_safe(v) for v in (
+            bates, family or "", file_name or "", subject or "", r.ai_decision, r.confidence_score,
+            r.reasoning, excerpts, r.considerations or "", r.attorney_decision or "",
+            r.attorney_note or "", "yes" if r.is_sample else "", r.prompt_version, r.api_model)])
+    await log_action(db, user, "review_results_exported", "review_project", str(project_id),
+                     production_id=production_id, details={"rows": len(rows)})
+    await db.commit()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return StreamingResponse(
+        iter([buf.getvalue()]), media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="ai-review-{project_id}-{stamp}.csv"'},
+    )
+
+
+def _csv_safe(value):
+    """Keep spreadsheet apps from running a cell as a formula."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+async def _scoped_sample(db, user, production_id: int, project_id: int) -> dict:
+    # Settle batches that have ended (e.g. canceled by a pause) first.
+    await arb.apply_finished_batches(db, project_id)
+    project = await _locked_project(db, production_id, project_id)
+    if arb.pending_batches(project):
+        raise HTTPException(status_code=409, detail=_RESULTS_PENDING)
+    seed = project.id * 1_000 + arb.prompt_version(project)
+    sample = arb.pick_sample(arb.scope_ids(project), project.sample_size, seed)
+    if not sample:
+        raise HTTPException(status_code=400, detail="The project's search matched no documents")
+    await db.execute(
+        delete(AIReviewResult)
+        .where(AIReviewResult.project_id == project_id)
+        .where(AIReviewResult.is_sample == 1)
+    )
+    project.status = "sampling"
+    project.total_documents = len(sample)
+    project.processed_documents = 0
+    await log_action(db, user, "review_sample_started", "review_project", str(project.id),
+                     production_id=production_id,
+                     details={"documents": len(sample), "criteria_version": arb.prompt_version(project)})
+    out = await _submit(db, project, sample, arb.KIND_SAMPLE, done_status="reviewing_sample")
+    return {"status": project.status, "sample_size": len(sample), **out}
+
+
+async def _scoped_run(db, user, production_id: int, project_id: int) -> dict:
+    # Settle batches that have ended (e.g. canceled by a pause) first.
+    await arb.apply_finished_batches(db, project_id)
+    project = await _locked_project(db, production_id, project_id)
+    if arb.pending_batches(project):
+        raise HTTPException(status_code=409, detail=_RESULTS_PENDING)
+    remaining = await arb.remaining_documents(db, project)
+    project.total_documents = len(arb.scope_ids(project))
+    if not remaining:
+        project.status = "complete"
+        await db.commit()
+        return {"status": "complete", "remaining": 0}
+    project.status = "running"
+    await log_action(db, user, "review_run_started", "review_project", str(project.id),
+                     production_id=production_id,
+                     details={"documents": len(remaining), "criteria_version": arb.prompt_version(project)})
+    out = await _submit(db, project, remaining, arb.KIND_FULL, done_status="complete")
+    return {"status": project.status, "remaining": len(remaining), **out}
+
+
+async def _submit(db, project: ReviewProject, doc_ids, kind: str, done_status: str) -> dict:
+    """Submit under the caller's row lock (held until the first batch is
+    recorded). A refused submit leaves the project paused, with whatever was
+    already submitted still on its way."""
+    project_id = project.id  # a rollback expires the object
+    try:
+        out = await arb.submit_documents(db, project, doc_ids, kind)
+    except Exception as e:
+        logger.exception("Review project %s: batch submit failed", project_id)
+        await db.rollback()
+        project = await db.get(ReviewProject, project_id, populate_existing=True)
+        project.status = "paused" if not arb.pending_batches(project) else project.status
+        await db.commit()
+        raise HTTPException(status_code=502, detail=(
+            f"The AI service did not accept the request ({type(e).__name__}); nothing more was "
+            "submitted. Try again in a few minutes.")) from e
+    if not out["submitted"]:
+        # Nothing to send (every document had nothing to read): done now.
+        project.status = done_status
+        await db.flush()
+    await db.refresh(project)
+    project.processed_documents = (await db.execute(
+        select(func.count()).select_from(AIReviewResult).where(
+            AIReviewResult.project_id == project.id,
+            *( [AIReviewResult.is_sample == 1] if kind == arb.KIND_SAMPLE else [] ))
+    )).scalar_one()
+    await db.commit()
+    return {"submitted": out["submitted"], "no_text": out["no_content"]}
 
 
 # ── Helpers ──
@@ -679,6 +934,9 @@ async def _project_out(db: AsyncSession, project: ReviewProject) -> ReviewProjec
         updated_at=project.updated_at,
         sample_agreement_rate=agreement_rate,
         decision_breakdown=breakdown if breakdown else None,
+        scope=project.scope,
+        pending_batches=len(arb.pending_batches(project)),
+        model=arb.REVIEW_MODEL if project.scope is not None else None,
     )
 
 

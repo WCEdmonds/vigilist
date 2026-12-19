@@ -68,3 +68,32 @@ async def fetch_if_done(batch_id: str) -> dict[str, str | None] | None:
     failed = sum(1 for v in out.values() if v is None)
     logger.info("Message batch %s ended: %d results, %d without text", batch_id, len(out), failed)
     return out
+
+
+async def fetch_messages_if_done(batch_id: str) -> dict[str, tuple[str, object | None]] | None:
+    """Like ``fetch_if_done`` but keeps each whole message (its usage, stop
+    reason and content), for callers that need more than the text: None while
+    the batch is processing; otherwise ``custom_id -> (outcome, message)``
+    where outcome is "succeeded", "refused" (message kept), or the API's
+    result type ("errored", "canceled", "expired") with message None."""
+    client = _client()
+    batch = await client.messages.batches.retrieve(batch_id)
+    if batch.processing_status != "ended":
+        return None
+    out: dict[str, tuple[str, object | None]] = {}
+    async for item in await client.messages.batches.results(batch_id):
+        result = item.result
+        if result.type == _SUCCEEDED:
+            outcome = "refused" if is_refusal_response(result.message) else _SUCCEEDED
+            out[item.custom_id] = (outcome, result.message)
+        else:
+            out[item.custom_id] = (result.type, None)
+    logger.info("Message batch %s ended: %d results", batch_id, len(out))
+    return out
+
+
+async def cancel(batch_id: str) -> None:
+    """Ask the API to stop a batch. Requests it already finished keep their
+    results; the rest end as "canceled"."""
+    client = _client()
+    await client.messages.batches.cancel(batch_id)

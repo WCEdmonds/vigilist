@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  bulkAcceptResults, createQueue, deleteReviewProject, getClassifyEstimate, getProjectStatus, listReviewProjects,
-  listReviewResults, pauseRun, recordDecision, runFull, runSample, startAutoClassification, updateReviewProject,
+  bulkAcceptResults, createQueue, deleteReviewProject, exportReviewResultsCsv, getClassifyEstimate, getProjectStatus,
+  getReviewProjectEstimate, listReviewProjects, listReviewResults, pauseRun, recordDecision, runFull, runSample,
+  startAutoClassification, updateReviewProject,
 } from '../api/client';
-import type { AIReviewResult, ClassifyEstimate, PaginatedReviewResults, ReviewProject } from '../types';
+import type {
+  AIReviewResult, ClassifyEstimate, PaginatedReviewResults, ReviewProject, ReviewProjectEstimate, ReviewProjectScope,
+} from '../types';
 import ReviewProjectSetup from './ReviewProjectSetup';
 import { showToast } from './Toast';
 
@@ -26,6 +29,29 @@ const CAT_COLORS: Record<string, string> = {
   gray: 'var(--color-neutral-500)',
 };
 
+const PROCESSING_STATUSES = ['sampling', 'running'];
+const RESULTS_PER_PAGE = 200;
+/** Progress poll while the server classifies in-process. */
+const POLL_MS = 3000;
+/** Calmer poll while AI batches are out (results take minutes). */
+const BATCH_POLL_MS = 15000;
+/** Stop polling after this long with no progress and nothing pending. */
+const STALL_MS = 5 * 60 * 1000;
+
+/** "Saved search: Name · 4,200 documents" — the documents a scoped project covers. */
+function describeScope(scope: ReviewProjectScope): string {
+  const what = scope.kind === 'saved_search'
+    ? `Saved search: ${scope.name || scope.query}`
+    : `Search: ${scope.query}`;
+  const count = `${scope.document_count.toLocaleString()} document${scope.document_count === 1 ? '' : 's'}`;
+  return `${what} · ${count}${scope.include_family ? ' (with family members)' : ''}`;
+}
+
+function csvFilename(projectName: string): string {
+  const base = projectName.trim().replace(/[^\w-]+/g, '_').replace(/^_+|_+$/g, '');
+  return `${base || 'review'}_results.csv`;
+}
+
 function getCategoryStyle(categories: { name: string; color: string; description: string }[], decision: string) {
   const cat = categories.find(c => c.name === decision);
   return {
@@ -44,11 +70,24 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
   const [loading, setLoading] = useState(false);
   const [sort, setSort] = useState('confidence_asc');
   const [decisionNote, setDecisionNote] = useState('');
-  const pollRef = useRef<number | null>(null);
+  const fetchSeq = useRef(0);
+
+  // Results filter + paging. The page belongs to one view (project, status,
+  // sort, filter) and falls back to 1 whenever that view changes.
+  const [decisionFilterRaw, setDecisionFilter] = useState('');
+  const [pageState, setPageState] = useState({ key: '', page: 1 });
+
+  // Polling gave up (no progress for a while, nothing pending) on this project.
+  const [stalledProjectId, setStalledProjectId] = useState<number | null>(null);
 
   // Bulk accept
   const [bulkThreshold, setBulkThreshold] = useState(80);
+  const [bulkDecisionRaw, setBulkDecision] = useState('');
   const [bulkAccepting, setBulkAccepting] = useState(false);
+
+  // Run full review / export
+  const [startingRun, setStartingRun] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   // One-click initial relevance pass (empty state): cost estimate + starter.
   const [estimate, setEstimate] = useState<ClassifyEstimate | null>(null);
@@ -93,35 +132,71 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
     if (proj) setActiveProject(proj);
   }, [activeProjectId, projects]);
 
-  // Load results when active project or sort changes — use stable ID, not object ref
+  // Primitive views of the active project, so effects re-run on real changes only.
+  const activeId = activeProject?.id ?? null;
+  const activeStatus = activeProject?.status ?? null;
+  const pendingBatches = activeProject?.pending_batches ?? 0;
+  const waitingOnBatches = pendingBatches > 0;
+  const pollStalled = activeId != null && stalledProjectId === activeId;
+  const categoryNames = activeProject?.categories.map(c => c.name) ?? [];
+  // A filter or bulk-accept category left over from another project means "all".
+  const decisionFilter = categoryNames.includes(decisionFilterRaw) ? decisionFilterRaw : '';
+  const bulkDecision = categoryNames.includes(bulkDecisionRaw) ? bulkDecisionRaw : '';
+  const viewKey = `${activeId}|${activeStatus}|${sort}|${decisionFilter}`;
+  const page = pageState.key === viewKey ? pageState.page : 1;
+  const setPage = (p: number) => setPageState({ key: viewKey, page: p });
+
+  // Load results when the project, its status, the sort, filter or page changes.
   const fetchResults = useCallback(async () => {
-    if (!activeProject) { setResults(null); return; }
+    if (activeId == null) { setResults(null); return; }
+    const seq = ++fetchSeq.current;
     setLoading(true);
     try {
       const res = await listReviewResults(
-        productionId, activeProject.id, 1, 200, sort,
-        { sample_only: activeProject.status === 'reviewing_sample' }
+        productionId, activeId, page, RESULTS_PER_PAGE, sort,
+        { sample_only: activeStatus === 'reviewing_sample', decision_filter: decisionFilter || undefined },
       );
-      setResults(res);
+      if (seq === fetchSeq.current) setResults(res);
+    } catch (e) {
+      if (seq === fetchSeq.current) showToast(e instanceof Error ? e.message : 'Could not load results', 'error');
     } finally {
-      setLoading(false);
+      if (seq === fetchSeq.current) setLoading(false);
     }
-  }, [activeProjectId, activeProject?.status, sort, productionId]);
+  }, [activeId, activeStatus, page, sort, decisionFilter, productionId]);
 
   useEffect(() => { fetchResults(); }, [fetchResults]);
 
-  // Poll status when running/sampling — use ref to avoid re-render loops
+  // Poll status while sampling/running. Each poll also lets the server apply
+  // any finished AI batch. Every 3s for in-process runs; every 15s while
+  // batches are out. Stops once the status is no longer sampling/running, or
+  // when nothing is pending and nothing has moved for STALL_MS.
   useEffect(() => {
-    if (!activeProject || !['sampling', 'running'].includes(activeProject.status)) {
-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-      return;
-    }
+    if (activeId == null || !activeStatus || !PROCESSING_STATUSES.includes(activeStatus) || pollStalled) return;
 
-    const projectId = activeProject.id;
+    const projectId = activeId;
+    let cancelled = false;
+    let timer: number | undefined;
+    let delay = waitingOnBatches ? BATCH_POLL_MS : POLL_MS;
+    let lastSignature = '';
+    let lastChangeAt = Date.now();
 
-    pollRef.current = window.setInterval(async () => {
+    const tick = async () => {
       try {
         const status = await getProjectStatus(productionId, projectId);
+        if (cancelled) return;
+        const pending = status.pending_batches ?? 0;
+        const stillProcessing = PROCESSING_STATUSES.includes(status.status);
+
+        if (!stillProcessing) {
+          // Finished (or paused/failed): refresh the list before the status
+          // change below ends this effect.
+          try {
+            const updated = await listReviewProjects(productionId);
+            if (!cancelled) setProjects(updated);
+          } catch { /* the progress fields below still update */ }
+          if (cancelled) return;
+        }
+
         // Only update the progress fields, don't replace the whole object
         setActiveProject(prev => prev && prev.id === projectId ? {
           ...prev,
@@ -129,24 +204,32 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
           processed_documents: status.processed_documents,
           total_documents: status.total_documents,
           total_cost_tokens: status.total_cost_tokens,
+          pending_batches: pending,
         } : prev);
+        if (!stillProcessing) return;
 
-        if (['reviewing_sample', 'complete'].includes(status.status)) {
-          if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-          // Refresh everything
-          const updated = await listReviewProjects(productionId);
-          setProjects(updated);
-          // Results will auto-refresh via the useEffect above since status changed
+        const signature = `${status.status}:${status.processed_documents}:${pending}`;
+        if (signature !== lastSignature) {
+          lastSignature = signature;
+          lastChangeAt = Date.now();
+        } else if (pending === 0 && Date.now() - lastChangeAt > STALL_MS) {
+          setStalledProjectId(projectId);
+          return;
         }
-      } catch { /* ignore */ }
-    }, 3000);
+        delay = pending > 0 ? BATCH_POLL_MS : POLL_MS;
+      } catch { /* transient — try again next tick */ }
+      if (!cancelled) timer = window.setTimeout(tick, delay);
+    };
 
-    return () => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; } };
-  }, [activeProjectId, activeProject?.status, productionId]);
+    // First check soon after opening, then at the calm pace.
+    timer = window.setTimeout(tick, POLL_MS);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [activeId, activeStatus, waitingOnBatches, pollStalled, productionId]);
 
   const handleSelectProject = (p: ReviewProject) => {
     setActiveProjectId(p.id);
     setSelectedResult(null);
+    setStalledProjectId(null);
   };
 
   const handleProjectCreated = async (project: ReviewProject) => {
@@ -154,15 +237,71 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
     setProjects(prev => [project, ...prev]);
     setActiveProjectId(project.id);
     setActiveProject(project);
+    setStalledProjectId(null);
     // Auto-run sample
-    await runSample(productionId, project.id);
-    setActiveProject(prev => prev ? { ...prev, status: 'sampling' } : prev);
+    try {
+      await runSample(productionId, project.id);
+      setActiveProject(prev => prev && prev.id === project.id ? { ...prev, status: 'sampling' } : prev);
+    } catch (e) {
+      showToast(`Could not start the sample: ${e instanceof Error ? e.message : 'unknown error'}`, 'error');
+    }
+  };
+
+  const startFullRun = async (projectId: number) => {
+    setStartingRun(true);
+    try {
+      await runFull(productionId, projectId);
+      setStalledProjectId(null);
+      setActiveProject(prev => prev && prev.id === projectId ? { ...prev, status: 'running' } : prev);
+    } catch (e) {
+      showToast(`Could not start the review: ${e instanceof Error ? e.message : 'unknown error'}`, 'error');
+    } finally {
+      setStartingRun(false);
+    }
   };
 
   const handleRunFull = async () => {
     if (!activeProject) return;
-    await runFull(productionId, activeProject.id);
-    setActiveProject(prev => prev ? { ...prev, status: 'running' } : prev);
+    const project = activeProject;
+    if (project.scope) {
+      // Scoped projects run through the batch API: confirm with the estimate.
+      setStartingRun(true);
+      let est: ReviewProjectEstimate | null = null;
+      try {
+        est = await getReviewProjectEstimate(productionId, project.id);
+      } catch { /* no estimate — confirm without it */ }
+      setStartingRun(false);
+      const lines = ['Run the full review?', describeScope(project.scope)];
+      if (est) {
+        lines.push(
+          `${est.doc_count.toLocaleString()} document${est.doc_count === 1 ? '' : 's'} to classify · estimated cost $${est.est_usd.toFixed(2)}`
+          + (est.model ? ` (${est.model})` : ''),
+        );
+        if (est.no_text > 0) {
+          lines.push(`${est.no_text.toLocaleString()} document${est.no_text === 1 ? ' has' : 's have'} no extracted text.`);
+        }
+      }
+      lines.push('Results come back from the AI in batches; you can leave this page and come back.');
+      if (!window.confirm(lines.join('\n\n'))) return;
+    }
+    await startFullRun(project.id);
+  };
+
+  const handleResume = async () => {
+    if (!activeProject) return;
+    await startFullRun(activeProject.id);
+  };
+
+  const handleExportCsv = async () => {
+    if (!activeProject) return;
+    setExporting(true);
+    try {
+      await exportReviewResultsCsv(productionId, activeProject.id, csvFilename(activeProject.name));
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Export failed', 'error');
+    } finally {
+      setExporting(false);
+    }
   };
 
   const handlePause = async () => {
@@ -214,7 +353,7 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
     if (!activeProject) return;
     setBulkAccepting(true);
     try {
-      const { accepted } = await bulkAcceptResults(productionId, activeProject.id, bulkThreshold);
+      const { accepted } = await bulkAcceptResults(productionId, activeProject.id, bulkThreshold, bulkDecision || undefined);
       showToast(`Accepted ${accepted} suggestions`, 'success');
       await fetchResults();
       const updated = await listReviewProjects(productionId);
@@ -254,12 +393,32 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
     }
   };
 
-  const isProcessing = activeProject && ['sampling', 'running'].includes(activeProject.status);
+  const isProcessing = activeProject && PROCESSING_STATUSES.includes(activeProject.status);
   const progressPct = activeProject && activeProject.total_documents > 0
     ? Math.round((activeProject.processed_documents / activeProject.total_documents) * 100) : 0;
 
   // Compute agreement rate from all results (not just current page)
   const agreementRate = results?.agreement_rate;
+  const totalPages = results ? Math.max(1, Math.ceil(results.total / (results.per_page || RESULTS_PER_PAGE))) : 1;
+
+  const pager = results && results.total > 0 && (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', fontSize: 'var(--text-xs)', color: 'var(--color-neutral-500)' }}>
+      <span>{results.total.toLocaleString()} result{results.total === 1 ? '' : 's'}</span>
+      {totalPages > 1 && (
+        <>
+          <button type="button" className="btn btn-ghost btn-xs" disabled={loading || page <= 1}
+            onClick={() => setPage(page - 1)}>
+            &larr; Prev
+          </button>
+          <span style={{ fontVariantNumeric: 'tabular-nums' }}>Page {page} of {totalPages}</span>
+          <button type="button" className="btn btn-ghost btn-xs" disabled={loading || page >= totalPages}
+            onClick={() => setPage(page + 1)}>
+            Next &rarr;
+          </button>
+        </>
+      )}
+    </div>
+  );
 
   return (
     <div className="review-lane" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -349,24 +508,34 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
               <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', marginBottom: 'var(--space-3)' }}>
                 <div style={{ flex: 1 }}>
                   <h2 style={{ margin: 0, fontFamily: 'var(--font-serif)', fontSize: 'var(--text-lg)' }}>{activeProject.name}</h2>
+                  {activeProject.scope && (
+                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-neutral-500)' }}>
+                      {describeScope(activeProject.scope)}
+                    </div>
+                  )}
                   <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-neutral-400)' }}>
                     {activeProject.processed_documents} / {activeProject.total_documents} documents
                     {activeProject.total_cost_tokens > 0 && ` · ${(activeProject.total_cost_tokens / 1000).toFixed(1)}K tokens`}
                     {agreementRate != null && ` · ${Math.round(agreementRate * 100)}% agreement`}
                     {activeProject.sample_agreement_rate != null && agreementRate == null && ` · ${Math.round(activeProject.sample_agreement_rate * 100)}% agreement`}
+                    {activeProject.model && ` · Model: ${activeProject.model}`}
                   </div>
                 </div>
                 {activeProject.status === 'reviewing_sample' && (
-                  <button className="btn btn-primary btn-sm" onClick={handleRunFull}>
-                    Run Full Corpus
+                  <button className="btn btn-primary btn-sm" onClick={handleRunFull} disabled={startingRun}>
+                    {startingRun ? 'Starting…' : activeProject.scope ? 'Run Full Review' : 'Run Full Corpus'}
                   </button>
                 )}
                 {isProcessing && (
                   <button className="btn btn-secondary btn-sm" onClick={handlePause}>Pause</button>
                 )}
                 {activeProject.status === 'paused' && (
-                  <button className="btn btn-primary btn-sm" onClick={handleRunFull}>Resume</button>
+                  <button className="btn btn-primary btn-sm" onClick={handleResume} disabled={startingRun}>Resume</button>
                 )}
+                <button className="btn btn-secondary btn-sm" onClick={handleExportCsv} disabled={exporting}
+                  title="Download every AI decision in this project as a spreadsheet">
+                  {exporting ? 'Exporting…' : 'Export results (CSV)'}
+                </button>
                 <button className="btn btn-ghost btn-sm" style={{ color: 'var(--color-danger-500)' }}
                   onClick={() => handleDelete(activeProject.id)}>Delete</button>
               </div>
@@ -378,7 +547,15 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
                 background: 'var(--color-neutral-50)', border: '1px solid var(--color-neutral-200)', borderRadius: 'var(--radius-md)',
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', fontSize: 'var(--text-sm)' }}>
-                  <span>Bulk accept &ge;</span>
+                  <span>Bulk accept</span>
+                  <select className="input input-sm" aria-label="Bulk accept category" value={bulkDecision}
+                    onChange={e => setBulkDecision(e.target.value)} style={{ width: 'auto' }}>
+                    <option value="">All categories</option>
+                    {activeProject.categories.filter(c => c.name !== 'needs_review').map(c => (
+                      <option key={c.name} value={c.name}>{c.name}</option>
+                    ))}
+                  </select>
+                  <span>&ge;</span>
                   <input
                     type="number" className="input" min={0} max={100}
                     value={bulkThreshold}
@@ -427,8 +604,23 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
                 </div>
               )}
 
-              {/* Sort controls */}
-              <div style={{ display: 'flex', gap: 'var(--space-2)', marginBottom: 'var(--space-2)', fontSize: 'var(--text-xs)' }}>
+              {/* AI batches out: results arrive in minutes, not seconds */}
+              {isProcessing && pendingBatches > 0 && !pollStalled && (
+                <div role="status" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-neutral-600)', marginBottom: 'var(--space-3)' }}>
+                  Waiting for the AI's results — usually a few minutes; you can leave this page and come back.
+                </div>
+              )}
+              {isProcessing && pollStalled && (
+                <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', fontSize: 'var(--text-sm)', color: 'var(--color-neutral-600)', marginBottom: 'var(--space-3)' }}>
+                  No progress in the last few minutes.
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={() => setStalledProjectId(null)}>
+                    Check again
+                  </button>
+                </div>
+              )}
+
+              {/* Sort, filter and paging */}
+              <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--space-2)', marginBottom: 'var(--space-2)', fontSize: 'var(--text-xs)' }}>
                 {[
                   { value: 'confidence_asc', label: 'Least confident' },
                   { value: 'confidence_desc', label: 'Most confident' },
@@ -439,14 +631,22 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
                     {s.label}
                   </button>
                 ))}
+                <select className="input input-sm" aria-label="Show AI decision" value={decisionFilter}
+                  onChange={e => setDecisionFilter(e.target.value)} style={{ width: 'auto' }}>
+                  <option value="">All decisions</option>
+                  {activeProject.categories.map(c => (
+                    <option key={c.name} value={c.name}>{c.name}</option>
+                  ))}
+                </select>
+                <div style={{ marginLeft: 'auto' }}>{pager}</div>
               </div>
 
               {/* Results list */}
               {loading ? (
-                <div className="loading-center"><span className="spinner spinner-md" /> Running AI review…</div>
+                <div className="loading-center"><span className="spinner spinner-md" /> Loading results…</div>
               ) : results?.results.length === 0 ? (
                 <div style={{ textAlign: 'center', padding: 'var(--space-8)', color: 'var(--color-neutral-400)' }}>
-                  {isProcessing ? 'Processing documents...' : 'No results yet'}
+                  {isProcessing ? 'Processing documents...' : decisionFilter ? `No ${decisionFilter} results` : 'No results yet'}
                 </div>
               ) : results?.results.map(r => (
                 <div key={r.id} onClick={() => setSelectedResult(r)} style={{
@@ -478,6 +678,9 @@ export default function AIReviewLane({ productionId, docCount, caseContext, onVi
                   )}
                 </div>
               ))}
+              {!loading && totalPages > 1 && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 'var(--space-2)' }}>{pager}</div>
+              )}
             </>
           )}
         </div>

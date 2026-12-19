@@ -8,7 +8,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.sql import text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 
 from app.models import Base
 
@@ -29,6 +29,15 @@ class ReviewProject(Base):
     total_documents = Column(Integer, nullable=False, default=0)
     processed_documents = Column(Integer, nullable=False, default=0)
     total_cost_tokens = Column(Integer, nullable=False, default=0)
+    # A chosen set of documents instead of the whole matter (None: the whole
+    # matter). `scope` describes the choice (kind, saved search, query,
+    # document_count); `scope_document_ids` is the snapshot of document ids
+    # taken when the project was made, loaded only when needed.
+    scope = Column(JSONB, nullable=True)
+    scope_document_ids = deferred(Column(JSONB, nullable=True))
+    # Message Batches submitted for this project:
+    # [{id, kind: sample|full, submitted_at, count, state: processing|applied, ...}]
+    batches = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list)
     created_by = Column(String(128), ForeignKey("users.id"), nullable=False)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
