@@ -951,3 +951,13 @@ export interface PrivilegeLogRow {
   produced_bates_begin?: string | null;
   produced_bates_end?: string | null;
 }
+
+/** The ordered list a document was opened from (a production set, search
+ *  results): Prev / Next in the viewer step through it, not the matter. */
+export interface DocNavContext {
+  ids: string[];
+  /** What the list is, said in the viewer: "Proposed production “Vol 3”". */
+  label: string;
+  /** Per document, shown beside its position (a produced Bates range). */
+  marks?: Record<string, string>;
+}

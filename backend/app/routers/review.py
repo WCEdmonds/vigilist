@@ -73,6 +73,10 @@ async def _validated_categories(db, production_id: int, categories: list[dict]) 
         if tag_ids:
             item["tag_ids"] = list(dict.fromkeys(tag_ids))
         out.append(item)
+    if not any(c["name"] == "needs_review" or "review" in c["name"] for c in out):
+        # Somewhere for documents the AI cannot decide, never a decision category.
+        out.append({"name": "needs_review", "color": "yellow",
+                    "description": "Not decided by the AI; an attorney should review"})
     if wanted:
         usable = set((await db.execute(
             select(Tag.id).where(Tag.id.in_(wanted), tags_visible_in([production_id]))
@@ -719,6 +723,7 @@ async def get_project_status(
     # Scoped projects classify through batches: each poll applies any that
     # have ended (one request at a time; a busy project is simply skipped).
     if project.scope is not None and arb.pending_batches(project):
+        await _send_some(db, project_id, budget_s=20)
         try:
             await arb.apply_finished_batches(db, project_id)
         except Exception:
@@ -775,6 +780,7 @@ async def export_results_csv(
         .order_by(Document.bates_begin, AIReviewResult.id)
     )).all()
     buf = io.StringIO()
+    buf.write("\ufeff")  # so Excel reads the file as UTF-8
     out = csv.writer(buf)
     out.writerow(["Document number", "Family", "File name", "Subject", "AI decision", "Confidence",
                   "Reasoning", "Key excerpts", "Considerations", "Attorney decision",
@@ -802,6 +808,9 @@ def _csv_safe(value):
     return value
 
 
+SUBMIT_BUDGET_S = 30  # time a request spends sending queued chunks (Hosting cuts off at 60s)
+
+
 async def _scoped_sample(db, user, production_id: int, project_id: int) -> dict:
     # Settle batches that have ended (e.g. canceled by a pause) first.
     await arb.apply_finished_batches(db, project_id)
@@ -820,61 +829,47 @@ async def _scoped_sample(db, user, production_id: int, project_id: int) -> dict:
     project.status = "sampling"
     project.total_documents = len(sample)
     project.processed_documents = 0
+    arb.enqueue(project, sample, arb.KIND_SAMPLE)
     await log_action(db, user, "review_sample_started", "review_project", str(project.id),
                      production_id=production_id,
                      details={"documents": len(sample), "criteria_version": arb.prompt_version(project)})
-    out = await _submit(db, project, sample, arb.KIND_SAMPLE, done_status="reviewing_sample")
-    return {"status": project.status, "sample_size": len(sample), **out}
+    await db.commit()
+    sent = await _send_some(db, project_id)
+    return {"status": "sampling", "sample_size": len(sample), "chunks_sent": sent}
 
 
 async def _scoped_run(db, user, production_id: int, project_id: int) -> dict:
     # Settle batches that have ended (e.g. canceled by a pause) first.
     await arb.apply_finished_batches(db, project_id)
     project = await _locked_project(db, production_id, project_id)
-    if arb.pending_batches(project):
+    if any(b.get("kind") == arb.KIND_FULL for b in arb.pending_batches(project)):
         raise HTTPException(status_code=409, detail=_RESULTS_PENDING)
-    remaining = await arb.remaining_documents(db, project)
+    # A sample still out keeps its documents; the run takes the rest.
+    in_flight = arb.in_flight_doc_ids(project)
+    remaining = [d for d in await arb.remaining_documents(db, project) if d not in in_flight]
     project.total_documents = len(arb.scope_ids(project))
-    if not remaining:
+    if not remaining and not in_flight:
         project.status = "complete"
         await db.commit()
         return {"status": "complete", "remaining": 0}
     project.status = "running"
+    arb.enqueue(project, remaining, arb.KIND_FULL)
     await log_action(db, user, "review_run_started", "review_project", str(project.id),
                      production_id=production_id,
                      details={"documents": len(remaining), "criteria_version": arb.prompt_version(project)})
-    out = await _submit(db, project, remaining, arb.KIND_FULL, done_status="complete")
-    return {"status": project.status, "remaining": len(remaining), **out}
-
-
-async def _submit(db, project: ReviewProject, doc_ids, kind: str, done_status: str) -> dict:
-    """Submit under the caller's row lock (held until the first batch is
-    recorded). A refused submit leaves the project paused, with whatever was
-    already submitted still on its way."""
-    project_id = project.id  # a rollback expires the object
-    try:
-        out = await arb.submit_documents(db, project, doc_ids, kind)
-    except Exception as e:
-        logger.exception("Review project %s: batch submit failed", project_id)
-        await db.rollback()
-        project = await db.get(ReviewProject, project_id, populate_existing=True)
-        project.status = "paused" if not arb.pending_batches(project) else project.status
-        await db.commit()
-        raise HTTPException(status_code=502, detail=(
-            f"The AI service did not accept the request ({type(e).__name__}); nothing more was "
-            "submitted. Try again in a few minutes.")) from e
-    if not out["submitted"]:
-        # Nothing to send (every document had nothing to read): done now.
-        project.status = done_status
-        await db.flush()
-    await db.refresh(project)
-    project.processed_documents = (await db.execute(
-        select(func.count()).select_from(AIReviewResult).where(
-            AIReviewResult.project_id == project.id,
-            *( [AIReviewResult.is_sample == 1] if kind == arb.KIND_SAMPLE else [] ))
-    )).scalar_one()
     await db.commit()
-    return {"submitted": out["submitted"], "no_text": out["no_content"]}
+    sent = await _send_some(db, project_id)
+    return {"status": "running", "remaining": len(remaining), "chunks_sent": sent}
+
+
+async def _send_some(db, project_id: int, budget_s: float = SUBMIT_BUDGET_S) -> int:
+    """Send queued chunks for a while; status polls send the rest."""
+    try:
+        return await arb.submit_queued(db, project_id, budget_s)
+    except Exception:
+        logger.exception("Review project %s: sending queued chunks failed", project_id)
+        await db.rollback()
+        return 0
 
 
 # ── Helpers ──

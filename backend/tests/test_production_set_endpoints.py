@@ -183,13 +183,49 @@ def test_members_list_maps_rows(monkeypatch):
     item = FakeItem(d1, item_id=1)
     db = FakeSession(
         get_objects={("ProductionSet", 1): ps},
-        responders=[("JOIN documents", FakeResult(rows=[(item, "C-001")]))],
+        responders=[("JOIN documents", FakeResult(rows=[(item, "C-001", None, None, None, None)]))],
     )
     out = asyncio.run(rps.list_production_set_documents(set_id=1, db=db, user=FakeUser()))
     assert len(out) == 1
     assert out[0].document_id == d1
     assert out[0].control_number == "C-001"
     assert out[0].bates_begin is None  # draft: not yet assigned
+
+
+def _member_rows(*specs):
+    """(control, family, custodian, day) -> member rows, control order."""
+    from datetime import datetime
+    rows = []
+    for i, (control, family, custodian, day) in enumerate(specs):
+        item = FakeItem(uuid4(), item_id=i + 1)
+        rows.append((item, control, family, custodian,
+                     datetime(2024, 1, day) if day else None, None))
+    return rows
+
+
+def test_a_draft_lists_its_documents_in_the_order_lock_numbers_them(monkeypatch):
+    """By custodian then date, families kept together: a reviewer steps
+    through the proposed production as it will go out."""
+    _patch(monkeypatch)
+    rows = _member_rows(("ACME 000001", "ACME 000001", "Bob", 5),
+                        ("ACME 000001 .0001", "ACME 000001", "Bob", None),
+                        ("ACME 000002", "ACME 000002", "Alice", 9),
+                        ("ACME 000003", None, "Alice", 2))
+    db = FakeSession(get_objects={("ProductionSet", 1): FakePS(sort_key="custodian_date")},
+                     responders=[("JOIN documents", FakeResult(rows=rows))])
+    out = asyncio.run(rps.list_production_set_documents(set_id=1, db=db, user=FakeUser()))
+    assert [m.control_number for m in out] == [
+        "ACME 000003", "ACME 000002", "ACME 000001", "ACME 000001 .0001"]
+
+
+def test_a_locked_set_lists_its_documents_by_the_numbers_lock_gave(monkeypatch):
+    _patch(monkeypatch)
+    rows = _member_rows(("ACME 000002", None, "Alice", 9), ("ACME 000001", None, "Bob", 5))
+    db = FakeSession(get_objects={("ProductionSet", 1): FakePS(status="locked",
+                                                               sort_key="custodian_date")},
+                     responders=[("JOIN documents", FakeResult(rows=rows))])
+    out = asyncio.run(rps.list_production_set_documents(set_id=1, db=db, user=FakeUser()))
+    assert [m.control_number for m in out] == ["ACME 000002", "ACME 000001"]
 
 
 # --- DELETE set -------------------------------------------------------------
@@ -1139,3 +1175,264 @@ def test_produced_pdf_link_mode_returns_the_url(monkeypatch):
     )
     out = asyncio.run(rps.get_produced_pdf(set_id=1, document_id=d1, link=True, db=db, user=FakeUser()))
     assert out["url"].endswith("SMITH000004.pdf")
+
+
+# --- inline images drawn inside email pages ----------------------------------
+# An email's pages draw its inline images (signature logos); the email's
+# inline_drawn lists the family attachments drawn there. A set created with
+# omit_inline_attachments leaves those attachments out at lock.
+
+from types import SimpleNamespace
+
+EMAIL, LOGO, REPORT = "ACME 000004", "ACME 000004 .0001", "ACME 000004 .0002"
+LOGO_PATH = "productions/1/attachments/x/logo.png"
+
+
+def _audit(monkeypatch):
+    calls = []
+
+    async def fake_log(db, user, action, resource_type, resource_id=None, **kw):
+        calls.append((action, kw.get("details")))
+
+    monkeypatch.setattr(rps, "log_action", fake_log)
+    return calls
+
+
+def test_create_stores_the_omit_inline_option(monkeypatch):
+    _patch(monkeypatch)
+    audit = _audit(monkeypatch)
+    db = FakeSession()
+    out = asyncio.run(rps.create_production_set(
+        production_id=1,
+        body=ProductionSetCreate(name="Vol 1", prefix="ACME", omit_inline_attachments=True),
+        db=db, user=FakeUser()))
+    [ps] = db.added
+    assert ps.omit_inline_attachments is True and ps.omitted_items is None
+    assert out.omit_inline_attachments is True and out.omitted_count == 0
+    assert audit == [("production_set_created",
+                      {"name": "Vol 1", "prefix": "ACME", "omit_inline_attachments": True})]
+
+
+def test_create_defaults_to_keeping_inline_attachments(monkeypatch):
+    _patch(monkeypatch)
+    db = FakeSession()
+    out = asyncio.run(rps.create_production_set(
+        production_id=1, body=ProductionSetCreate(name="Vol 1", prefix="ACME"),
+        db=db, user=FakeUser()))
+    assert db.added[0].omit_inline_attachments is False and out.omit_inline_attachments is False
+
+
+def test_detail_and_list_report_the_option_and_omitted_count(monkeypatch):
+    _patch(monkeypatch)
+    ps = FakePS(status="locked")
+    ps.omit_inline_attachments = True
+    ps.omitted_items = [{"document_id": str(uuid4())}, {"document_id": str(uuid4())}]
+    db = FakeSession(get_objects={("ProductionSet", 1): ps},
+                     responders=[("sum(production_set_items.pages)", FakeResult(rows=[])),
+                                 ("FROM production_set_items", FakeResult(items=[])),
+                                 ("FROM production_sets", FakeResult(items=[ps, FakePS(set_id=2)]))])
+    out = asyncio.run(rps.get_production_set(set_id=1, db=db, user=FakeUser()))
+    assert (out.omit_inline_attachments, out.omitted_count) == (True, 2)
+    listed = asyncio.run(rps.list_production_sets(production_id=1, db=db, user=FakeUser()))
+    # A set object without the columns (older fakes) reads as off / none.
+    assert [(o.omit_inline_attachments, o.omitted_count) for o in listed] == [(True, 2), (False, 0)]
+
+
+def _inline_set(omit=True, logo_privileged=False):
+    """An email (2 pages) drawing a logo that has no pages of its own, and a
+    3-page report attached to the same email."""
+    p, a, b = uuid4(), uuid4(), uuid4()
+    items = [FakeItem(p, item_id=1), FakeItem(a, item_id=2), FakeItem(b, item_id=3)]
+    ps = FakePS(prefix="ACME")
+    ps.omit_inline_attachments, ps.omitted_items = omit, None
+    logo_images = ["l1.png"] if logo_privileged else []
+    db = FakeSession(
+        get_objects={("ProductionSet", 1): ps},
+        responders=[
+            ("tags.designation", FakeResult()),
+            ("length(documents.text_content)", FakeResult()),
+            ("documents.inline_drawn", FakeResult(rows=[(p, "email", [str(a)], [str(a)])])),
+            ("coalesce", FakeResult()),
+            ("production_set_items", FakeResult(items=items)),
+            ("documents.image_paths", FakeResult(rows=[
+                (p, EMAIL, None, ["p1.png", "p2.png"], None, None),
+                (a, LOGO, None, logo_images, None, None),
+                (b, REPORT, None, ["r1.png", "r2.png", "r3.png"], None, None)])),
+            ("documents.imaging_status", FakeResult(rows=[
+                (p, "email", None, "done", EMAIL, None),
+                (a, "png", LOGO_PATH, None, EMAIL, None),
+                (b, "pdf", "productions/1/attachments/x/r.pdf", "done", EMAIL, None)])),
+            ("is_privilege", FakeResult(rows=[(a,)] if logo_privileged else [])),
+            ("count(redactions.id)", FakeResult()),
+            ("documents.page_count", FakeResult(rows=[
+                (p, EMAIL, EMAIL, None, TS, None, 2, None, "email", None),
+                (a, LOGO, EMAIL, None, None, None, 1, None, "png", LOGO_PATH),
+                (b, REPORT, EMAIL, None, None, None, 3, None, "pdf",
+                 "productions/1/attachments/x/r.pdf")])),
+        ],
+    )
+    return ps, items, db, (p, a, b)
+
+
+def test_lock_leaves_out_the_inline_logo_and_numbers_without_a_gap(monkeypatch):
+    _patch(monkeypatch)
+    audit = _audit(monkeypatch)
+    ps, items, db, (p, a, b) = _inline_set()
+    out = asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    by_doc = {i.document_id: i for i in items}
+    assert (by_doc[p].bates_begin, by_doc[p].bates_end) == ("ACME000001", "ACME000002")
+    assert (by_doc[b].bates_begin, by_doc[b].bates_end) == ("ACME000003", "ACME000005")
+    assert [by_doc[d].sort_order for d in (p, b)] == [1, 2]
+    assert by_doc[a].bates_begin is None and by_doc[a].sort_order is None
+    assert (out.doc_count, out.page_count, out.bates_end, out.omitted_count) == (2, 5, "ACME000005", 1)
+    assert ps.status == "locked" and ps.conflicts_overridden_by is None
+    assert ps.omitted_items == [
+        {"document_id": str(a), "control_number": LOGO, "parent_control_number": EMAIL}]
+    # Its item row is gone, as if removed: render, export and the log never see it.
+    [delete] = [q for q in db.executed if q.startswith("DELETE FROM production_set_items")]
+    assert "production_set_items.document_id = ANY" in delete
+    [(action, details)] = [c for c in audit if c[0] == "production_set_locked"]
+    assert details["omitted_count"] == 1 and details["omitted_document_ids"] == [str(a)]
+
+
+def test_validation_preview_matches_what_lock_leaves_out(monkeypatch):
+    _patch(monkeypatch)
+    ps, items, db, (p, a, b) = _inline_set()
+    preview = asyncio.run(rps.get_validation(set_id=1, db=db, user=FakeUser()))
+    assert preview["total"] == 0 and preview["needs_pages"] == []
+    asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    assert [{k: c[k] for k in ("document_id", "control_number", "parent_control_number")}
+            for c in preview["inline_omitted"]] == ps.omitted_items
+
+
+def test_lock_without_the_option_keeps_the_logo_and_needs_its_pages(monkeypatch):
+    _patch(monkeypatch)
+    ps, items, db, _ids = _inline_set(omit=False)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    assert exc.value.status_code == 409 and "Prepare pages for 1 document" in exc.value.detail
+    assert not any(q.startswith("DELETE") for q in db.executed)
+
+
+def test_lock_with_the_option_off_records_nothing_left_out(monkeypatch):
+    _patch(monkeypatch)
+    d1 = uuid4()
+    ps = FakePS()
+    ps.omit_inline_attachments, ps.omitted_items = False, None
+    db = FakeSession(
+        get_objects={("ProductionSet", 1): ps},
+        responders=[
+            ("coalesce", FakeResult()),
+            ("production_set_items", FakeResult(items=[FakeItem(d1, item_id=1)])),
+            ("documents.image_paths", FakeResult(rows=[(d1, "C-1", None, ["p1.jpg"], None, None)])),
+            ("documents.page_count", FakeResult(rows=[(d1, "C-1", None, None, TS, None, 3, None, "email", None)])),
+        ],
+    )
+    out = asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    assert out.omitted_count == 0 and ps.omitted_items is None
+
+
+def test_privileged_logo_drawn_in_the_email_needs_an_override(monkeypatch):
+    _patch(monkeypatch)
+    audit = _audit(monkeypatch)
+    from app.schemas import ProductionSetLockRequest
+    ps, items, db, (p, a, b) = _inline_set(logo_privileged=True)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    assert exc.value.status_code == 409 and "inline_withheld=1" in exc.value.detail
+    assert "inline_omitted" not in exc.value.detail and "auto_native" not in exc.value.detail
+    out = asyncio.run(rps.lock_production_set(
+        set_id=1, body=ProductionSetLockRequest(override_conflicts=True), db=db, user=FakeUser()))
+    # Never left out: it's withheld on its own slip sheet.
+    by_doc = {i.document_id: i for i in items}
+    assert by_doc[a].disposition == "withhold" and by_doc[a].pages == 1
+    assert out.omitted_count == 0 and ps.omitted_items == [] and out.doc_count == 3
+    [(_, details)] = [c for c in audit if c[0] == "production_set_conflicts_overridden"]
+    assert details["inline_withheld"] == 1 and details["total"] == 1
+    assert "inline_omitted" not in details and "auto_native" not in details
+
+
+def test_lock_refuses_when_nothing_would_be_left_to_produce(monkeypatch):
+    _patch(monkeypatch)
+    d1 = uuid4()
+
+    async def fake_conflicts(db, ps, doc_ids):
+        return {"inline_omitted": [{"document_id": str(d1), "control_number": LOGO,
+                                    "parent_control_number": EMAIL, "detail": "x"}],
+                "total": 0}
+
+    monkeypatch.setattr(rps, "compute_conflicts", fake_conflicts)
+    ps = FakePS()
+    ps.omit_inline_attachments = True
+    db = FakeSession(get_objects={("ProductionSet", 1): ps},
+                     responders=[("production_set_items", FakeResult(items=[FakeItem(d1, item_id=1)]))])
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(rps.lock_production_set(set_id=1, body=None, db=db, user=FakeUser()))
+    assert exc.value.status_code == 422 and ps.status == "draft"
+
+
+def test_unlock_puts_left_out_documents_back(monkeypatch):
+    _patch(monkeypatch)
+    audit = _audit(monkeypatch)
+    monkeypatch.setattr(rps, "delete_prefix", lambda prefix: 0)
+    p, a, gone = uuid4(), uuid4(), uuid4()
+    ps = FakePS(status="locked", render_status="rendered")
+    ps.omit_inline_attachments = True
+    ps.omitted_items = [
+        {"document_id": str(a), "control_number": LOGO, "parent_control_number": EMAIL},
+        {"document_id": str(gone), "control_number": REPORT, "parent_control_number": EMAIL},
+        {"document_id": str(p), "control_number": EMAIL, "parent_control_number": EMAIL},
+    ]
+    item = FakeItem(p, item_id=1, sort_order=1, bates_begin="ACME000001",
+                    bates_end="ACME000002", pages=2, disposition="produce")
+    db = FakeSession(get_objects={("ProductionSet", 1): ps},
+                     responders=[("FROM documents", FakeResult(rows=[(a,), (p,)])),
+                                 ("production_set_items", FakeResult(items=[item]))])
+    out = asyncio.run(rps.unlock_production_set(set_id=1, db=db, user=FakeUser()))
+    # Only what still exists and isn't already a member comes back.
+    assert [(i.production_set_id, i.document_id) for i in db.added] == [(1, a)]
+    assert ps.omitted_items is None and ps.status == "draft" and out.omitted_count == 0
+    [(_, details)] = [c for c in audit if c[0] == "production_set_unlocked"]
+    assert details["restored"] == 1
+    [q] = [q for q in db.executed if "FROM documents" in q]
+    assert "documents.production_id = " in q
+
+
+def test_unlock_without_left_out_documents_restores_nothing(monkeypatch):
+    _patch(monkeypatch)
+    monkeypatch.setattr(rps, "delete_prefix", lambda prefix: 0)
+    ps = FakePS(status="locked", render_status="rendered")
+    ps.omitted_items = []
+    db = FakeSession(get_objects={("ProductionSet", 1): ps},
+                     responders=[("production_set_items", FakeResult(items=[]))])
+    asyncio.run(rps.unlock_production_set(set_id=1, db=db, user=FakeUser()))
+    assert db.added == [] and ps.omitted_items is None
+    assert not any("FROM documents" in q for q in db.executed)
+
+
+def test_reprepare_clears_inline_drawn(monkeypatch):
+    _patch(monkeypatch)
+
+    async def no_refusals(db, ps, docs):
+        return {}
+
+    async def no_notes(db, ids):
+        return {}
+
+    async def fake_dispatch(ids, user_id):
+        pass
+
+    monkeypatch.setattr(rps, "reprepare_refusals", no_refusals)
+    monkeypatch.setattr(rps, "annotation_counts", no_notes)
+    monkeypatch.setattr(rps.imaging_router, "_dispatch", fake_dispatch)
+    from app.schemas import ProductionSetReprepareRequest
+    doc = SimpleNamespace(id=uuid4(), production_id=1, bates_begin=EMAIL, file_type="email",
+                          image_paths=["p1.png"], ocr_paths=["p1.json"], header_regions={},
+                          imaged_from="email", inline_drawn=[str(uuid4())],
+                          imaging_status="done", imaging_error=None, imaging_requested_at=None)
+    db = FakeSession(get_objects={("ProductionSet", 1): FakePS()},
+                     responders=[("WHERE documents.id = ANY", FakeResult(items=[doc]))])
+    out = asyncio.run(rps.reprepare_set_email_pages(
+        1, ProductionSetReprepareRequest(document_ids=[doc.id]), db=db, user=FakeUser()))
+    assert out["queued"] == 1
+    assert doc.inline_drawn is None and doc.image_paths == [] and doc.imaged_from is None

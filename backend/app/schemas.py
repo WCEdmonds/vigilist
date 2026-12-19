@@ -1024,6 +1024,7 @@ class ProductionSetCreate(BaseModel):
     image_format: str = "pdf"
     native_file_types: list[str] = []
     volume_max_mb: int | None = None
+    omit_inline_attachments: bool = False
 
 
 class ProductionSetOut(BaseModel):
@@ -1057,6 +1058,8 @@ class ProductionSetOut(BaseModel):
     image_format: str = "pdf"
     native_file_types: list[str] = []
     volume_max_mb: int | None = None
+    omit_inline_attachments: bool = False
+    omitted_count: int = 0
 
     model_config = {"from_attributes": True}
 
@@ -1090,6 +1093,7 @@ class ProductionSetLockOut(BaseModel):
     page_count: int
     bates_begin: str
     bates_end: str
+    omitted_count: int = 0
 
 
 class ProductionSetLockRequest(BaseModel):

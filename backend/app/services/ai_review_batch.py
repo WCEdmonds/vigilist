@@ -26,8 +26,10 @@ from __future__ import annotations
 import json
 import logging
 import random
+import time
+from collections import Counter
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -63,22 +65,29 @@ BATCH_USD_PER_OUTPUT_TOKEN = 10 / 1_000_000
 EST_OUTPUT_TOKENS_PER_DOC = 1_500  # thinking + answer, at REVIEW_EFFORT
 EST_HEADER_TOKENS_PER_DOC = 250
 
+STATE_QUEUED = "queued"
 STATE_PROCESSING = "processing"
 STATE_APPLIED = "applied"
+STATE_CANCELED = "canceled"
+STATE_FAILED = "failed"
+PENDING_STATES = (STATE_QUEUED, STATE_PROCESSING)
+MAX_SUBMIT_ATTEMPTS = 3
 KIND_SAMPLE = "sample"
 KIND_FULL = "full"
 
 
 def fallback_category(categories: list[dict]) -> str:
     """Where a document the AI could not decide goes: "needs_review" when the
-    project has it, else a category whose name says review, else the first."""
+    project has it, else a category whose name says review."""
     names = [c.get("name") for c in categories if c.get("name")]
     if "needs_review" in names:
         return "needs_review"
     for name in names:
         if "review" in name:
             return name
-    return names[0] if names else "needs_review"
+    # Never a decision category (the first is usually the weightiest): scoped
+    # projects always have a review category (the router adds one).
+    return "needs_review"
 
 
 def output_schema(categories: list[dict]) -> dict:
@@ -271,7 +280,8 @@ def prompt_version(project: ReviewProject) -> int:
 
 
 def pending_batches(project: ReviewProject) -> list[dict]:
-    return [b for b in (project.batches or []) if b.get("state") == STATE_PROCESSING]
+    """Chunks queued to send or sent and not yet applied."""
+    return [b for b in (project.batches or []) if b.get("state") in PENDING_STATES]
 
 
 def scope_ids(project: ReviewProject) -> list[UUID]:
@@ -344,18 +354,35 @@ async def _insert_results(db, rows: list[dict]) -> int:
     return tokens
 
 
-async def submit_documents(db, project: ReviewProject, doc_ids: list[UUID], kind: str) -> dict:
-    """Classify `doc_ids` for `project`: record a fallback result at once for
-    documents with nothing to read, and submit the rest as batches, each
-    recorded on the project (and committed) as soon as it is created.
+def enqueue(project: ReviewProject, doc_ids: list[UUID], kind: str) -> int:
+    """Queue `doc_ids` for classification as chunks of at most
+    BATCH_MAX_REQUESTS, recorded on the project (the caller commits). Queued
+    chunks are sent by ``submit_queued``, a few per request, so no request
+    runs long. Returns the number of chunks."""
+    records = list(project.batches or [])
+    ids = [str(i) for i in doc_ids]
+    n = 0
+    for i in range(0, len(ids), BATCH_MAX_REQUESTS):
+        part = ids[i:i + BATCH_MAX_REQUESTS]
+        records.append({"key": uuid4().hex, "id": None, "kind": kind, "state": STATE_QUEUED,
+                        "count": len(part), "doc_ids": part, "attempts": 0,
+                        "prompt_version": prompt_version(project)})
+        n += 1
+    project.batches = records
+    return n
 
-    The caller holds the project's row lock and has set its status."""
+
+def in_flight_doc_ids(project: ReviewProject) -> set[UUID]:
+    """Documents in a queued or processing batch."""
+    return {UUID(i) for b in pending_batches(project) for i in (b.get("doc_ids") or [])}
+
+
+async def _build_chunk(db, project: ReviewProject, doc_ids: list[UUID], kind: str):
+    """(requests, fallback rows for documents with nothing to read)."""
     categories = project.categories or []
     system_prompt = build_system_prompt(project.prompt_text, categories)
     schema = output_schema(categories)
-    is_sample = kind == KIND_SAMPLE
     docs, parent_of = await _load_docs(db, doc_ids)
-
     empty_rows, requests = [], []
     for doc_id in doc_ids:
         doc = docs.get(doc_id)
@@ -365,41 +392,89 @@ async def submit_documents(db, project: ReviewProject, doc_ids: list[UUID], kind
             empty_rows.append(_result_row(
                 project, doc_id,
                 fallback_result(categories, "No extracted text or email header to classify."),
-                is_sample=is_sample, tokens=0, model="none"))
+                is_sample=kind == KIND_SAMPLE, tokens=0, model="none"))
             continue
         requests.append((str(doc_id), request_params(
             system_prompt, schema, build_document_message(doc, parent_of.get(doc_id)))))
-    if empty_rows:
-        # Committed with the first batch (or by the caller): until then the
-        # caller's row lock keeps a second run from starting.
-        await _insert_results(db, empty_rows)
+    return requests, empty_rows
 
-    submitted, batch_ids = 0, []
-    chunk, size = [], 0
-    system_bytes = len(system_prompt.encode())
 
-    async def flush():
-        nonlocal chunk, size, submitted
-        if not chunk:
-            return
-        batch_id = await claude_batch.submit(chunk)
-        record = {"id": batch_id, "kind": kind, "count": len(chunk), "state": STATE_PROCESSING,
-                  "submitted_at": datetime.now(timezone.utc).isoformat(),
-                  "prompt_version": prompt_version(project)}
-        project.batches = [*(project.batches or []), record]
+async def submit_queued(db, project_id: int, budget_s: float) -> int:
+    """Send the project's queued chunks, one at a time under its row lock,
+    until none are left or `budget_s` has passed. Each chunk is recorded as
+    processing (with its batch id) in the same commit that ends its lock. A
+    refused submit leaves the chunk queued for the next call; after
+    MAX_SUBMIT_ATTEMPTS it is marked failed. Returns the chunks sent."""
+    deadline = time.monotonic() + budget_s
+    sent = 0
+    while time.monotonic() < deadline:
+        project = (await db.execute(
+            select(ReviewProject).where(ReviewProject.id == project_id)
+            .options(undefer(ReviewProject.scope_document_ids))
+            .with_for_update(skip_locked=True).execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if project is None:  # another request is sending or applying
+            await db.rollback()
+            return sent
+        records = [dict(b) for b in (project.batches or [])]
+        rec = next((b for b in records if b.get("state") == STATE_QUEUED), None)
+        if rec is None:
+            await db.rollback()
+            return sent
+        ids = [UUID(i) for i in rec["doc_ids"]]
+        requests, empty_rows = await _build_chunk(db, project, ids, rec["kind"])
+        if empty_rows:
+            await _insert_results(db, empty_rows)
+        now = datetime.now(timezone.utc).isoformat()
+        if requests:
+            try:
+                rec["id"] = await claude_batch.submit(requests)
+            except Exception as e:
+                await db.rollback()
+                logger.warning("Review project %s: batch submit refused (%s: %s)",
+                               project_id, type(e).__name__, str(e)[:300])
+                project = (await db.execute(
+                    select(ReviewProject).where(ReviewProject.id == project_id)
+                    .options(undefer(ReviewProject.scope_document_ids))
+                    .with_for_update().execution_options(populate_existing=True)
+                )).scalar_one()
+                records = [dict(b) for b in (project.batches or [])]
+                for b in records:
+                    if b.get("key") == rec["key"]:
+                        b["attempts"] = int(b.get("attempts") or 0) + 1
+                        b["last_error"] = type(e).__name__
+                        if b["attempts"] >= MAX_SUBMIT_ATTEMPTS:
+                            b["state"] = STATE_FAILED
+                project.batches = records
+                await _settle_status(db, project, records)
+                await db.commit()
+                return sent
+            rec.update(state=STATE_PROCESSING, submitted_at=now, count=len(requests),
+                       no_content=len(empty_rows))
+        else:
+            rec.update(state=STATE_APPLIED, applied_at=now, applied=0, no_content=len(empty_rows))
+        project.batches = records
+        if not requests:
+            await _settle_status(db, project, records)
+        await _refresh_counts(db, project)
         await db.commit()
-        batch_ids.append(batch_id)
-        submitted += len(chunk)
-        chunk, size = [], 0
+        sent += 1
+        logger.info("Review project %s: sent chunk %s (%d requests, %d with nothing to read)",
+                    project_id, rec.get("id") or rec["key"], len(requests), len(empty_rows))
+    return sent
 
-    for cid, params in requests:
-        req_bytes = len(params["messages"][0]["content"].encode()) + system_bytes + 2_000
-        if chunk and (len(chunk) >= BATCH_MAX_REQUESTS or size + req_bytes > BATCH_MAX_BYTES):
-            await flush()
-        chunk.append((cid, params))
-        size += req_bytes
-    await flush()
-    return {"submitted": submitted, "no_content": len(empty_rows), "batches": batch_ids}
+
+async def _settle_status(db, project: ReviewProject, records: list[dict]) -> None:
+    """Once nothing is queued or processing: sampling -> reviewing_sample;
+    running -> complete, or paused when documents are left without a result."""
+    if any(b.get("state") in PENDING_STATES for b in records):
+        return
+    if project.status == "sampling":
+        project.status = "reviewing_sample"
+    elif project.status == "running":
+        # The caller loaded the project with its scope (undeferred).
+        remaining = await remaining_documents(db, project)
+        project.status = "complete" if not remaining else "paused"
 
 
 async def _refresh_counts(db, project: ReviewProject) -> None:
@@ -441,6 +516,7 @@ async def apply_finished_batches(db, project_id: int) -> bool:
                                           func.char_length(Document.text_content) > MAX_DOC_CHARS)
             )).scalars())
         rows, unanswered, refused = [], 0, 0
+        errors = Counter(o for o, _m in results.values() if o not in ("succeeded", "refused"))
         for cid, (outcome, message) in results.items():
             doc_id = UUID(cid)
             if outcome == "succeeded":
@@ -458,7 +534,8 @@ async def apply_finished_batches(db, project_id: int) -> bool:
         tokens = await _insert_results(db, rows)
         project.total_cost_tokens = (project.total_cost_tokens or 0) + tokens
         rec.update(state=STATE_APPLIED, applied_at=datetime.now(timezone.utc).isoformat(),
-                   applied=len(rows), refused=refused, unanswered=unanswered)
+                   applied=len(rows), refused=refused, unanswered=unanswered,
+                   errors=dict(errors))
         changed = True
         logger.info("Review project %s: batch %s applied (%d results, %d refused, %d unanswered)",
                     project.id, rec["id"], len(rows), refused, unanswered)
@@ -466,12 +543,7 @@ async def apply_finished_batches(db, project_id: int) -> bool:
         await db.rollback()
         return True
     project.batches = records
-    if not any(b.get("state") == STATE_PROCESSING for b in records):
-        if project.status == "sampling":
-            project.status = "reviewing_sample"
-        elif project.status == "running":
-            remaining = await remaining_documents(db, project)
-            project.status = "complete" if not remaining else "paused"
+    await _settle_status(db, project, records)
     await _refresh_counts(db, project)
     await db.commit()
     return True
@@ -490,17 +562,24 @@ async def remaining_documents(db, project: ReviewProject) -> list[UUID]:
 
 
 async def cancel_pending(project: ReviewProject) -> int:
-    """Ask the API to stop the project's unfinished batches. Their finished
-    requests are still applied by the next poll; the rest come back canceled
-    and are picked up by the next run."""
+    """Stop the project's unfinished work: queued chunks are dropped, and the
+    API is asked to stop sent batches (their finished requests are still
+    applied by the next poll; the rest come back canceled). The documents are
+    picked up by the next run. The caller commits."""
     n = 0
-    for rec in pending_batches(project):
-        try:
-            await claude_batch.cancel(rec["id"])
+    records = [dict(b) for b in (project.batches or [])]
+    for rec in records:
+        if rec.get("state") == STATE_QUEUED:
+            rec["state"] = STATE_CANCELED
             n += 1
-        except Exception as e:  # already ended, or the API refused: the poll settles it
-            logger.warning("Review project %s: cancel of batch %s failed: %s",
-                           project.id, rec["id"], type(e).__name__)
+        elif rec.get("state") == STATE_PROCESSING:
+            try:
+                await claude_batch.cancel(rec["id"])
+                n += 1
+            except Exception as e:  # already ended, or the API refused: the poll settles it
+                logger.warning("Review project %s: cancel of batch %s failed: %s",
+                               project.id, rec["id"], type(e).__name__)
+    project.batches = records
     return n
 
 

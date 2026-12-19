@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Document, ProductionSet, ProductionSetItem, Redaction
 from app.services import storage
-from app.services.endorse import page_bates_numbers, slip_sheet, stamp_page
+from app.services.endorse import page_bates_numbers, place_on_page, slip_sheet, stamp_page
 from app.services.page_drift import item_pages_drifted, page_drift_message
 from app.services.redaction_drift import drift_message, redaction_drift
 from app.services.redaction_render import burn_page
@@ -115,7 +115,9 @@ PDF_JPEG_QUALITY = 85
 
 
 def _endorsed_pages(image_paths, reds_by_page, bates, designation):
-    """Yield (page Bates, burned + stamped page image), loading one at a time."""
+    """Yield (page Bates, burned + stamped page image), loading one at a time.
+    Redactions are burned first (their boxes are percentages of the image as
+    reviewed); a small image is then set on a full page before stamping."""
     for idx, raw_path in enumerate(image_paths, start=1):
         img = _load_page(raw_path)
         if img is None:
@@ -124,7 +126,7 @@ def _endorsed_pages(image_paths, reds_by_page, bates, designation):
             img = burn_page(img, reds_by_page[idx])
         # guard drift between lock snapshot and current image count
         bates_text = bates[min(idx, len(bates)) - 1]
-        yield bates_text, stamp_page(img, bates_text, designation)
+        yield bates_text, stamp_page(place_on_page(img), bates_text, designation)
 
 
 def _pdf_from_pages(pages) -> bytes | None:

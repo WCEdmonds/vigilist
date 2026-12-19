@@ -948,6 +948,11 @@ export interface ProductionSetInfo {
   image_format: string;
   native_file_types: string[];
   volume_max_mb: number | null;
+  /** Lock leaves out attachments whose images are drawn inside their produced
+   *  email (small inline images such as signature logos); unlock puts them back. */
+  omit_inline_attachments: boolean;
+  /** How many attachments lock left out under that option (0 for a draft). */
+  omitted_count: number;
 }
 
 export interface ProductionSetMember {
@@ -969,6 +974,12 @@ export interface ValidationConflict {
   imaging?: 'in_progress' | 'failed' | 'not_started';
   /** needs_pages only, when imaging is "failed": why. */
   error?: string;
+  /** inline_withheld / inline_designation only: the attachment whose image
+   *  the email's pages draw (an email can be listed once per such attachment). */
+  attachment_document_id?: string;
+  attachment_control_number?: string | null;
+  /** inline_omitted only: the email the attachment's image is drawn inside. */
+  parent_control_number?: string | null;
 }
 
 export interface ValidationReport {
@@ -979,8 +990,17 @@ export interface ValidationReport {
   needs_pages?: ValidationConflict[];
   redactions_overridden?: ValidationConflict[];
   attachment_names_redacted?: ValidationConflict[];
+  /** An image drawn inside a produced email whose own attachment document is
+   *  privileged, redacted or withheld: the email's pages would show it. */
+  inline_withheld?: ValidationConflict[];
+  /** An image drawn inside a produced email whose attachment carries a legend
+   *  (e.g. Attorneys' Eyes Only) the email's pages don't. */
+  inline_designation?: ValidationConflict[];
   /** Not conflicts: documents that can't be imaged and will be produced natively. */
   auto_native?: ValidationConflict[];
+  /** Not conflicts: attachments whose images are drawn inside their email,
+   *  left out at lock (the set's omit_inline_attachments option). */
+  inline_omitted?: ValidationConflict[];
   total: number;
 }
 
@@ -994,7 +1014,9 @@ export interface ManifestReport {
 }
 
 /** An email whose stored pages differ from what the current renderer lays out
- *  (or that failed to lay out: `error` set, `pages_expected` null). */
+ *  (or that failed to lay out: `error` set, `pages_expected` null): a
+ *  different number of pages, or different inline images drawn in them, so
+ *  `pages_now` may equal `pages_expected`. */
 export interface EmailPageCheckRow {
   document_id: string;
   control_number: string;
@@ -1003,6 +1025,10 @@ export interface EmailPageCheckRow {
   disposition: string | null;
   pages_now: number;
   pages_expected: number | null;
+  /** Inline images the stored pages draw; null when never recorded. */
+  inline_now: number | null;
+  /** Inline images the current layout draws; null when layout failed. */
+  inline_expected: number | null;
   error: string | null;
   can_reprepare: boolean;
   /** Why it can't be re-prepared, when `can_reprepare` is false. */
@@ -1041,6 +1067,7 @@ export const createProductionSet = (productionId: number, body: {
   name: string; prefix: string; padding?: number; start_number?: number;
   sort_key?: string; designation?: string | null;
   image_format?: string; native_file_types?: string[]; volume_max_mb?: number | null;
+  omit_inline_attachments?: boolean;
 }) => request<ProductionSetInfo>(`/api/productions/${productionId}/production-sets`, json(body));
 
 export const getProductionSet = (setId: number) =>
@@ -1069,7 +1096,7 @@ export const getProductionSetValidation = (setId: number) =>
   request<ValidationReport>(`/api/production-sets/${setId}/validation`);
 
 export const lockProductionSet = (setId: number, overrideConflicts = false) =>
-  request<{ doc_count: number; page_count: number; bates_begin: string; bates_end: string }>(
+  request<{ doc_count: number; page_count: number; bates_begin: string; bates_end: string; omitted_count: number }>(
     `/api/production-sets/${setId}/lock`, json({ override_conflicts: overrideConflicts }));
 
 export const renderProductionSet = (setId: number) =>

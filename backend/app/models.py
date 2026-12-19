@@ -144,6 +144,15 @@ class Document(Base):
     # Emails: page-1 box of each header line, {field: {page, x, y, w, h}} in
     # 0-100 page percentages; blanks load-file fields a redaction covers.
     header_regions = Column(JSONB, nullable=True)
+    # Emails: ids (str) of the family's attachment documents whose images
+    # these pages draw inside the email (inline images: signature logos,
+    # pasted screenshots). NULL = laid out before this was recorded, or not
+    # an email. Cleared whenever pages are reset.
+    inline_drawn = Column(JSONB(none_as_null=True), nullable=True)
+    # Of inline_drawn, the ones the drawing stands in for (small single-frame
+    # logos and icons drawn at about their size): the Attachments: line
+    # leaves them out and a production set may leave them out.
+    inline_replaced = Column(JSONB(none_as_null=True), nullable=True)
     processing_status = Column(String(20), nullable=False, default="pending")
     family_id = Column(String(255), nullable=True)
     thread_id = Column(String(255), nullable=True)
@@ -587,6 +596,13 @@ class ProductionSet(Base):
     image_format = Column(String(10), nullable=False, default="pdf")  # 'pdf' | 'tiff'
     native_file_types = Column(JSONB, nullable=False, default=list)   # file_type values produced natively
     volume_max_mb = Column(Integer, nullable=True)                    # NULL = single volume
+    # Leave out, at lock, attachments whose images are drawn inside their
+    # produced email (inline logos). Lock records what it left out in
+    # omitted_items ({document_id, control_number, parent_control_number})
+    # so unlock can put those documents back.
+    omit_inline_attachments = Column(Boolean, nullable=False, default=False,
+                                     server_default="false")
+    omitted_items = Column(JSONB(none_as_null=True), nullable=True)
 
     items = relationship("ProductionSetItem", back_populates="production_set", cascade="all, delete-orphan")
 

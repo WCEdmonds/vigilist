@@ -11,6 +11,11 @@ from PIL import Image, ImageDraw, ImageFont
 from app.services.production_numbering import format_bates
 
 SLIP_W, SLIP_H = 1240, 1754  # A4 @ ~150 DPI, matches documents.py index pages
+# Letter at 150 DPI: the size a small image is set on (PDF pages are emitted
+# at 150 px per inch, production_render.PDF_RESOLUTION).
+PAGE_W, PAGE_H = 1275, 1650
+PAGE_MARGIN = 75       # half an inch
+STAMP_BAND = 150       # an inch kept clear at the foot for the Bates and designation
 _DEJAVU_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 
@@ -44,6 +49,26 @@ def _stamp_text(draw: ImageDraw.ImageDraw, img_w: int, img_h: int,
     draw.rectangle([x, y, x + tw + pad * 2, y + th + pad * 2],
                    fill="white", outline="black")
     draw.text((x + pad - bbox[0], y + pad - bbox[1]), text, fill="black", font=font)
+
+
+def place_on_page(img: Image.Image) -> Image.Image:
+    """An image that fits on a page at its own size (a signature logo, an
+    icon, a pasted screenshot) set on a white Letter page, upright unless it
+    only fits sideways: at the top, never resized, clear of the stamp band, so
+    the stamps never cover it and the PDF page is a normal size. Stamped at
+    its own size, a 120 x 40 logo became a page under an inch wide with the
+    Bates and designation drawn across it.
+
+    Anything larger (a scan, a rendered page, a photo, a long receipt) is
+    returned as it is: shrinking it to fit would cost legibility."""
+    w, h = img.size
+    for pw, ph in ((PAGE_W, PAGE_H), (PAGE_H, PAGE_W)):
+        if w <= pw - 2 * PAGE_MARGIN and h <= ph - PAGE_MARGIN - STAMP_BAND:
+            page = Image.new("RGB", (pw, ph), "white")
+            page.paste(img.convert("RGB") if img.mode != "RGB" else img,
+                       ((pw - w) // 2, PAGE_MARGIN))
+            return page
+    return img
 
 
 def stamp_page(img: Image.Image, bates_text: str,

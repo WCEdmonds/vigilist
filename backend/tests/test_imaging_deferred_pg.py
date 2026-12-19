@@ -23,9 +23,9 @@ def test_email_imaging_reads_the_deferred_body_without_a_lazy_load(monkeypatch):
 
     seen = {}
 
-    def fake_build_pages(doc, kind, names, *, ocr_fn):
+    def fake_build_pages(doc, kind, names, *, ocr_fn, load_image=None):
         seen["html"] = doc.email_body_html  # read in the worker thread
-        return (["p1.jpg"], ["p1.txt"], 1, None)
+        return imaging.BuiltPages(["p1.jpg"], ["p1.txt"], 1, None)
 
     monkeypatch.setattr(imaging, "build_pages", fake_build_pages)
 

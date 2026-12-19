@@ -216,13 +216,13 @@ _HIDDEN_HTML = ('<style>.hero{background:#0b2a4a}</style>'
 
 def _layout_used(monkeypatch, doc):
     used = []
-    orig = ep.email_html
+    orig = ep._body_html
 
-    def spy(d, names, plain=False):
+    def spy(d, plain, images=None):
         used.append(plain)
-        return orig(d, names, plain=plain)
+        return orig(d, plain, images)
 
-    monkeypatch.setattr(ep, "email_html", spy)
+    monkeypatch.setattr(ep, "_body_html", spy)
     pages = ep.render_email_pages(doc, [])
     return ("plain" if used[-1] else "html"), pages
 

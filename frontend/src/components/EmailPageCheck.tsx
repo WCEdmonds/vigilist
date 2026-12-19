@@ -9,9 +9,13 @@ interface Props {
   /** Name the CSV download. */
   name: string;
   prefix: string;
+  /** A draft set: nothing produced yet, so fresh pages simply go into it. */
+  draft: boolean;
   /** Where a replacement set could start, for the next-step note. */
   batesBegin: string | null;
   onOpenDoc: (id: string) => void;
+  /** Emails were queued for new pages (a draft's validation now waits on them). */
+  onReprepared?: () => void;
 }
 
 // Each request is also time-boxed server side (Firebase Hosting's proxy cuts
@@ -34,6 +38,17 @@ function producedRange(r: EmailPageCheckRow): string {
     : r.produced_begin;
 }
 
+/** How the inline images drawn in the email's pages would change, or null
+ *  when they wouldn't (or the layout failed). Never recorded counts as none. */
+function inlineChange(r: EmailPageCheckRow): string | null {
+  if (r.inline_expected == null) return null;
+  const now = r.inline_now ?? 0;
+  if (now !== r.inline_expected) return `inline images: ${now} → ${r.inline_expected}`;
+  // Same count, same pages: listed only because it draws different images.
+  if (r.inline_now != null && !r.error && r.pages_expected === r.pages_now) return 'different inline images';
+  return null;
+}
+
 /** RFC 4180: quote when needed, double the quotes. */
 function csvCell(v: string | number | null): string {
   const s = v == null ? '' : String(v);
@@ -52,12 +67,13 @@ function downloadCsv(rows: (string | number | null)[][], filename: string) {
 }
 
 /**
- * Lays a locked set's prepared emails out again with the current renderer
- * and lists those whose page count would change, so their pages can be
- * re-prepared for a new production set. The check runs in small chunks:
- * one request for a whole set would outlive the hosting proxy.
+ * Lays a set's prepared emails out again with the current renderer and lists
+ * those that would land on a different number of pages or show their inline
+ * images differently, so their pages can be re-prepared: in a draft, before
+ * it locks; in a locked set, for a new production set. The check runs in
+ * small chunks: one request for a whole set would outlive the hosting proxy.
  */
-export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpenDoc }: Props) {
+export default function EmailPageCheck({ setId, name, prefix, draft, batesBegin, onOpenDoc, onReprepared }: Props) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [rows, setRows] = useState<EmailPageCheckRow[]>([]);
@@ -196,6 +212,9 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
         failed: (prev?.failed ?? []).filter(f => !(f.document_id in status)),
       }));
     }
+    // Always: a batch the server took then failed to start (or that threw
+    // after the server cleared pages) still changed what lock may do.
+    onReprepared?.();
     try {
       setImaging((await checkEmailPages(setId, 0, 0)).imaging);
     } catch (e) {
@@ -214,18 +233,23 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
     const noted = ready.filter(r => r.annotations > 0).length;
     if (!window.confirm(
       `Replace the page images of ${plural(k, 'email')} with a fresh layout?\n\n`
-      + 'This set’s rendered pages and package are kept exactly as delivered, but these documents will no longer match them. '
-      + 'To produce the corrected pages, build a new production set.'
+      + (draft
+        ? 'This draft can be locked once the new pages are prepared. Sets already packaged keep the pages they delivered.'
+        : 'This set’s rendered pages and package are kept exactly as delivered, but these documents will no longer match them. '
+          + 'To produce the corrected pages, build a new production set.')
       + (noted ? `\n\n${plural(noted, 'email')} ${noted === 1 ? 'has' : 'have'} reviewer notes pinned to pages. `
         + 'The notes keep their old page number and position, so they may land on the wrong page or on none.' : ''),
     )) return;
     reprepare(ready.map(r => r.document_id));
   };
 
+  // A draft has produced nothing: no produced range, and its pages are as prepared.
+  const stored = draft ? 'Prepared' : 'Produced';
   const handleCsv = () => downloadCsv([
-    ['Produced Begin', 'Produced End', 'Control Number', 'Disposition', 'Pages Produced', 'Pages Now', 'Status'],
-    ...rows.map(r => [r.produced_begin, r.produced_end, r.control_number, r.disposition,
-      r.pages_now, r.pages_expected, statusOf(r)]),
+    [...(draft ? [] : ['Produced Begin', 'Produced End']), 'Control Number', 'Disposition',
+      `Pages ${stored}`, 'Pages Now', `Inline Images ${stored}`, 'Inline Images Now', 'Status'],
+    ...rows.map(r => [...(draft ? [] : [r.produced_begin, r.produced_end]), r.control_number, r.disposition,
+      r.pages_now, r.pages_expected, r.inline_now, r.inline_expected, statusOf(r)]),
   ], `email_pages_${(name || prefix).replace(/[^\w.-]+/g, '_')}.csv`);
 
   const left = imaging ? imaging.queued + imaging.running : 0;
@@ -249,6 +273,8 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
   const unlaid = rows.length - differ.length;
   const pagesNow = differ.reduce((n, r) => n + r.pages_now, 0);
   const pagesExpected = differ.reduce((n, r) => n + (r.pages_expected ?? 0), 0);
+  const inlineDiffer = differ.filter(r => inlineChange(r) !== null).length;
+  const asStored = draft ? 'as prepared' : 'as produced';
   const notChecked = skipped > 0 ? ` ${skipped} not checked.` : '';
   const failed = imaging?.failed ?? [];
   const showImaging = phase !== 'running' && (watching || failed.length > 0);
@@ -258,14 +284,15 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
   const summary = (() => {
     if (total === 0) return 'No prepared emails in this set.';
     if (rows.length === 0) {
-      if (skipped === 0) return `All ${total} prepared emails lay out on the same number of pages as produced.`;
+      if (skipped === 0) return `All ${total} prepared emails lay out ${asStored}: same number of pages, same inline images.`;
       return total > skipped
-        ? `All ${total - skipped} emails checked lay out on the same number of pages as produced.${notChecked}`
+        ? `All ${total - skipped} emails checked lay out ${asStored}: same number of pages, same inline images.${notChecked}`
         : `No emails could be checked.${notChecked}`;
     }
     const parts: string[] = [];
     if (differ.length > 0) {
-      parts.push(`${differ.length} of ${total} emails would lay out differently now (${pagesNow} pages → ${pagesExpected} pages).`);
+      const inline = inlineDiffer > 0 ? `; ${inlineDiffer} with different inline images` : '';
+      parts.push(`${differ.length} of ${total} emails would lay out differently now (${pagesNow} pages → ${pagesExpected} pages${inline}).`);
     }
     if (unlaid > 0) parts.push(`${unlaid} of ${total} couldn’t be laid out.`);
     return parts.join(' ') + notChecked;
@@ -279,7 +306,9 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
           <button type="button" className="sf-clear" disabled={acting} onClick={startCheck}>Check again</button>
         )}
       </div>
-      <p className="sf-hint">Lay this set’s emails out again with the current renderer and list any whose page count would change.</p>
+      <p className="sf-hint">
+        Lay this set’s emails out again with the current renderer and list any that would land on a different number of pages or show their inline images differently.
+      </p>
 
       <div className="pb-stack">
         {phase === 'idle' && (
@@ -331,25 +360,31 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
               <table className="pb-members-table" aria-label="Emails that would lay out differently">
                 <thead>
                   <tr>
-                    <th scope="col">Produced</th>
+                    {!draft && <th scope="col">Produced</th>}
                     <th scope="col">Control no.</th>
                     <th scope="col">Pages</th>
                     <th scope="col">Status</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.slice(0, SHOWN).map(r => (
-                    <tr key={r.document_id}>
-                      <td className="pb-mono">{producedRange(r)}</td>
-                      <td>
-                        <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(r.document_id)}>
-                          {r.control_number}
-                        </button>
-                      </td>
-                      <td>{r.pages_now} → {r.pages_expected ?? '—'}</td>
-                      <td className={r.error && !sent[r.document_id] ? 'pb-warn-text' : undefined}>{statusOf(r)}</td>
-                    </tr>
-                  ))}
+                  {rows.slice(0, SHOWN).map(r => {
+                    const inline = inlineChange(r);
+                    return (
+                      <tr key={r.document_id}>
+                        {!draft && <td className="pb-mono">{producedRange(r)}</td>}
+                        <td>
+                          <button type="button" className="pb-doc-link" onClick={() => onOpenDoc(r.document_id)}>
+                            {r.control_number}
+                          </button>
+                        </td>
+                        <td>
+                          {r.pages_now} → {r.pages_expected ?? '—'}
+                          {inline && <div className="sf-note">{inline}</div>}
+                        </td>
+                        <td className={r.error && !sent[r.document_id] ? 'pb-warn-text' : undefined}>{statusOf(r)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -440,8 +475,14 @@ export default function EmailPageCheck({ setId, name, prefix, batesBegin, onOpen
         {showNext && (
           <div className="pb-actions">
             <p className="sf-note">
-              Next: build a new production set with the same tag and options.
-              It can start at {batesBegin ?? 'this set’s first number'} only if this set was never served; otherwise continue after it.
+              {draft ? (
+                'Next: check again to confirm the new pages, then lock this set.'
+              ) : (
+                <>
+                  Next: build a new production set with the same tag and options.
+                  It can start at {batesBegin ?? 'this set’s first number'} only if this set was never served; otherwise continue after it.
+                </>
+              )}
             </p>
             <button type="button" className="btn btn-secondary btn-xs" disabled={acting} onClick={startCheck}>Check again</button>
           </div>

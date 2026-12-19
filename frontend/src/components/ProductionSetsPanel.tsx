@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { listProductionSets, type ProductionSetInfo } from '../api/client';
-import type { Tag } from '../types';
+import type { DocNavContext, Tag } from '../types';
 import ProductionBuilder from './ProductionBuilder';
 
 interface Props {
@@ -10,6 +10,12 @@ interface Props {
   /** "Select all N documents" is on: the selection is a query, not these ids. */
   selectionIsAll?: boolean;
   onOpenDoc: (id: string) => void;
+  /** Opens the viewer at startId, Prev / Next stepping through the context. */
+  onReview: (context: DocNavContext, startId: string) => void;
+  /** The set open in the builder, kept by the caller so it is still open
+   *  after a document opened from it is closed. */
+  openSetId: number | 'new' | null;
+  onOpenSetChange: (id: number | 'new' | null) => void;
 }
 
 function statusChip(s: ProductionSetInfo): string {
@@ -22,9 +28,8 @@ function statusChip(s: ProductionSetInfo): string {
   return 'Locked';
 }
 
-export default function ProductionSetsPanel({ productionId, tags, selectedIds, selectionIsAll, onOpenDoc }: Props) {
+export default function ProductionSetsPanel({ productionId, tags, selectedIds, selectionIsAll, onOpenDoc, onReview, openSetId: builderSet, onOpenSetChange: setBuilderSet }: Props) {
   const [sets, setSets] = useState<ProductionSetInfo[]>([]);
-  const [builderSet, setBuilderSet] = useState<number | 'new' | null>(null);
 
   const refresh = useCallback(() => {
     listProductionSets(productionId).then(setSets).catch(e => console.warn('listProductionSets failed:', e));
@@ -68,6 +73,11 @@ export default function ProductionSetsPanel({ productionId, tags, selectedIds, s
           <span style={{ fontWeight: 600 }}>{s.name}</span>
           <span style={{ display: 'flex', gap: 'var(--space-3)', alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-neutral-600)' }}>
             <span>{s.doc_count} docs</span>
+            {s.omitted_count > 0 && (
+              <span title="Attachments left out at lock: their images show inside their email">
+                {s.omitted_count} inline left out
+              </span>
+            )}
             {s.bates_begin && <span>{s.bates_begin} – {s.bates_end}</span>}
             <span style={{ padding: '2px 8px', background: 'rgba(44,62,107,0.06)', borderRadius: 'var(--radius-sm)' }}>
               {statusChip(s)}
@@ -84,6 +94,8 @@ export default function ProductionSetsPanel({ productionId, tags, selectedIds, s
           selectionIsAll={selectionIsAll}
           existingSets={sets}
           onOpenDoc={onOpenDoc}
+          onReview={onReview}
+          onCreated={id => setBuilderSet(id)}
           onClose={() => { setBuilderSet(null); refresh(); }}
         />
       )}

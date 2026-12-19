@@ -279,3 +279,27 @@ def test_render_item_refuses_pages_prepared_after_lock_at_the_same_count(monkeyp
     with pytest.raises(RuntimeError, match="Pages changed after lock"):
         asyncio.run(pr.render_item(db, ps, item))
     assert uploads == []
+
+
+def test_small_images_render_as_letter_pages_with_the_redaction_burned_first(monkeypatch):
+    """A signature logo produced as its own document must come out on a normal
+    page, not as a page the size of the logo with the stamps drawn across it;
+    its redaction box is a percentage of the logo, so it is burned before."""
+    import fitz
+
+    logo = Image.new("RGB", (120, 40), (200, 0, 0))
+    scan = Image.new("RGB", (2550, 3300), "white")
+    monkeypatch.setattr(pr, "_load_page", lambda path: (logo if path == "logo" else scan).copy())
+    pages = list(pr._endorsed_pages(["logo", "scan"], {1: [FakeRed(1)]},
+                                    ["ACME000001", "ACME000002"], "CONFIDENTIAL"))
+    first, second = pages[0][1], pages[1][1]
+    assert first.size == (1275, 1650)
+    assert second.size == (2550, 3300)               # a full page is untouched
+    left = (1275 - 120) // 2
+    # 10%..30% of the logo: x 12..36, y 4..12 -> burned black, in place on the page
+    assert first.getpixel((left + 20, 75 + 8)) == (0, 0, 0)
+    assert first.getpixel((left + 100, 75 + 30)) == (200, 0, 0)
+
+    pdf = pr._pdf_from_pages(iter(pages))
+    doc = fitz.open(stream=pdf, filetype="pdf")
+    assert (round(doc[0].rect.width), round(doc[0].rect.height)) == (612, 792)
