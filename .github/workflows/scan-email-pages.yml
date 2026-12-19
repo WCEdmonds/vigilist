@@ -1,0 +1,55 @@
+# One-off, read-only scan for unreadable email pages in one production set.
+# Runs only on pushes to this branch (never on main). The repository is public:
+# the job prints nothing about the matter, and its result is encrypted to
+# .github/scan-result-pubkey.txt before upload; only the holder of the private key reads it.
+name: Scan email pages (one-off)
+
+on:
+  push:
+    branches:
+      - claude/scan-email-pages-xd0rb7
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PROJECT_ID: ediscover
+      REGION: us-central1
+      SERVICE_NAME: vigilist-api
+      PRODUCTION_SET_ID: '6'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+      - name: Scan (read-only) and encrypt the result
+        run: |
+          DB_URL=$(gcloud run services describe $SERVICE_NAME \
+            --region=$REGION --project=$PROJECT_ID --format=json 2>/dev/null \
+            | jq -r '.spec.template.spec.containers[0].env[]? | select(.name=="VIGILIST_DATABASE_URL") | .value // empty')
+          [ -n "$DB_URL" ] || { echo "::error::no database URL"; exit 1; }
+          echo "::add-mask::$DB_URL"
+          pip install -q pymupdf numpy
+          VIGILIST_DATABASE_URL="$DB_URL" python backend/scripts/scan_invisible_email_pages.py \
+            "$PRODUCTION_SET_ID" result.json
+          openssl rand -out key.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in result.json -out result.json.enc -pass file:key.bin
+          openssl pkeyutl -encrypt -pubin -inkey .github/scan-result-pubkey.txt \
+            -pkeyopt rsa_padding_mode:oaep -in key.bin -out key.bin.enc
+          rm -f result.json key.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-result-encrypted
+          path: |
+            result.json.enc
+            key.bin.enc
+          retention-days: 1
