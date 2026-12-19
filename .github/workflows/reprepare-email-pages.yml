@@ -1,10 +1,9 @@
-# One-off maintenance (WRITES): re-prepare the bloated email pages of one
-# locked, packaged production set. Runs only on pushes to this branch, never on
-# main; delete the branch once it has run. The repository is public: the job
-# prints counts only. The script stops without writing unless every check
-# passes, including the exact number of affected emails.
-# See backend/scripts/reprepare_set_email_pages.py.
-name: Re-prepare email pages (one-off)
+# One-off maintenance follow-up (READ-ONLY): the re-prepare step
+# (backend/scripts/reprepare_set_email_pages.py) has run once and is no longer
+# invoked. This waits for the worker to image the documents it queued and
+# reports counts only (public repository). Runs only on pushes to this branch,
+# never on main; delete the branch once done.
+name: Re-prepare email pages (one-off) - status
 
 on:
   push:
@@ -26,7 +25,6 @@ jobs:
       REGION: us-central1
       SERVICE_NAME: vigilist-api
       PRODUCTION_SET_ID: '6'
-      EXPECTED_EMAILS: '179'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,8 +40,8 @@ jobs:
       - name: Install
         run: |
           pip install -q "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.30" "pydantic-settings>=2.7" \
-            "pgvector>=0.3" "pymupdf>=1.24" "numpy>=2.0" "google-cloud-tasks>=2.16"
-      - name: Re-prepare (no writes unless every check passes)
+            "pgvector>=0.3"
+      - name: Imaging status of the re-prepared emails (read-only)
         working-directory: backend
         run: |
           set -euo pipefail
@@ -58,4 +56,4 @@ jobs:
                        + "export \(.name)=\(.value | @sh)"' > "$ENV_FILE"
           grep -q '^export VIGILIST_DATABASE_URL=' "$ENV_FILE" || { echo "::error::no database URL"; exit 1; }
           source "$ENV_FILE"
-          python scripts/reprepare_set_email_pages.py "$PRODUCTION_SET_ID" "$EXPECTED_EMAILS"
+          python scripts/reprepare_status.py "$PRODUCTION_SET_ID" 40
