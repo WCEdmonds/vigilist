@@ -206,6 +206,8 @@ export interface SearchResponse {
   per_page: number;
   /** Echo of the applied "Mentions" filter (absent from servers that predate it). */
   entity_id?: string | null;
+  /** Echo of the applied tag filter (absent from servers that predate it). */
+  tag_id?: number | null;
 }
 
 export interface PaginatedDocuments {

@@ -99,6 +99,11 @@ class BulkTagRequest(BaseModel):
     tag_ids: list[int]
 
 
+class DocumentTagsLookup(BaseModel):
+    """A page of result rows whose tag chips need refreshing."""
+    document_ids: list[UUID] = Field(..., min_length=1, max_length=500)
+
+
 class BulkTagQuery(BaseModel):
     """The /api/search filter fields, so a bulk action resolves the same set
     the reviewer is looking at."""
@@ -311,6 +316,7 @@ class SearchResponse(BaseModel):
     # Echo of the applied "Mentions" filter: the UI enables select-all-matching
     # and filtered export under the chip only when this matches.
     entity_id: UUID | None = None
+    tag_id: int | None = None  # echo of the applied tag filter
 
 
 class PaginatedDocuments(BaseModel):

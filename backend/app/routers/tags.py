@@ -12,6 +12,7 @@ from app.dependencies import ROLE_RANK, get_accessible_production_ids, get_user_
 from app.services import bulk_tagging as bt
 from app.services.audit import log_action
 from app.services.privilege import DISPOSITIONS
+from app.services.search import tags_by_document
 from app.services.sql_arrays import ids_match
 from app.services.tag_scope import CROSS_MATTER_DETAIL, require_tags_fit, tag_fits, tags_visible_in
 from app.schemas import (
@@ -19,6 +20,7 @@ from app.schemas import (
     BulkTagByQueryRequest,
     BulkTagRequest,
     DocumentTagOut,
+    DocumentTagsLookup,
     TagCreate,
     TagOut,
     TagPrivilegeUpdate,
@@ -270,6 +272,24 @@ async def remove_tag(
                      production_id=doc.production_id, details={"tag_id": tag_id})
     await db.commit()
     return {"ok": True}
+
+
+@router.post("/documents/tags-lookup")
+async def tags_lookup(
+    body: DocumentTagsLookup,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Current tags of the documents on screen, so result rows can refresh
+    their chips after tagging in the viewer (a family tag changes rows other
+    than the one opened). Documents the caller cannot open are left out."""
+    accessible = await get_accessible_production_ids(db, user)
+    visible = (await db.execute(
+        select(Document.id).where(ids_match(Document.id, body.document_ids),
+                                  Document.production_id.in_(accessible))
+    )).scalars().all()
+    tags = await tags_by_document(db, visible)
+    return {"tags": {str(doc_id): tags.get(doc_id, []) for doc_id in visible}}
 
 
 @router.post("/documents/bulk-tag")

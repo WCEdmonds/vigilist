@@ -286,6 +286,7 @@ export async function searchDocuments(
   extras?: SearchExtras,
   folderId?: number,
   entityId?: string,
+  tagId?: number,
 ): Promise<SearchResponse> {
   const params = new URLSearchParams({ q, page: String(page), per_page: String(perPage), sort });
   if (productionId) params.set('production_id', String(productionId));
@@ -305,6 +306,7 @@ export async function searchDocuments(
   if (extras?.dateFrom || extras?.dateTo) params.set('tz', browserTimeZone());
   if (folderId) params.set('folder_id', String(folderId));
   if (entityId) params.set('entity_id', entityId);
+  if (tagId) params.set('tag_id', String(tagId));
   return request<SearchResponse>(`/api/search?${params}`);
 }
 
@@ -325,6 +327,11 @@ export const createTag = (productionId: number, data: { name: string; category: 
 // family: code the parent email and its attachments together.
 export const applyTags = (docId: string, tagIds: number[], family = false) =>
   request<DocumentTagEntry[]>(`/api/documents/${docId}/tags`, json({ tag_ids: tagIds, family }));
+
+/** Current tags of the rows on screen, keyed by document id (documents the
+ *  caller cannot open are left out). */
+export const getTagsForDocuments = (docIds: string[]) =>
+  request<{ tags: Record<string, Tag[]> }>('/api/documents/tags-lookup', json({ document_ids: docIds }));
 
 export const removeTag = (docId: string, tagId: number, family = false) =>
   request(`/api/documents/${docId}/tags/${tagId}${family ? '?family=true' : ''}`, { method: 'DELETE' });
@@ -520,6 +527,7 @@ export async function exportSearchCsv(
     extras?: SearchExtras;
     folderId?: number;
     entityId?: string;
+    tagId?: number;
   },
 ) {
   // Same filters as the on-screen search, so the file matches what the
@@ -542,6 +550,7 @@ export async function exportSearchCsv(
   if (extras?.dateTo) params.set('date_to', extras.dateTo);
   if (filters?.folderId) params.set('folder_id', String(filters.folderId));
   if (filters?.entityId) params.set('entity_id', filters.entityId);
+  if (filters?.tagId) params.set('tag_id', String(filters.tagId));
   // Always send the timezone: the report's Date Sent column uses it too.
   params.set('tz', browserTimeZone());
   await downloadCsv(`/api/export/search/csv?${params}`, 'metadata_report.csv');

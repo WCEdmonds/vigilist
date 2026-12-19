@@ -114,6 +114,7 @@ async def export_search_csv(
     tz: str | None = Query(None, max_length=64),
     folder_id: int | None = None,
     entity_id: UUID | None = None,
+    tag_id: int | None = None,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -146,6 +147,7 @@ async def export_search_csv(
             tz=tz,
             folder_id=folder_id,
             entity_id=entity_id,
+            tag_id=tag_id,
         )
     except ValueError as e:  # unknown timezone
         raise HTTPException(status_code=422, detail=str(e))

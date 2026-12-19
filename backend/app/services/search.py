@@ -8,7 +8,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Document, DocumentTag, EntityMention, FolderDocument
+from app.models import Document, DocumentTag, EntityMention, FolderDocument, Tag
+from app.schemas import TagOut
+from app.services.sql_arrays import ids_match
 
 
 # Characters allowed inside a tsquery lexeme. Everything else (quotes,
@@ -398,6 +400,24 @@ async def search_documents(
         })
 
     return results, total
+
+
+async def tags_by_document(db: AsyncSession, ids) -> dict[UUID, list[dict]]:
+    """Each document's tags for result rows (search, find similar), in one
+    query for the page. Documents without tags are absent from the map."""
+    ids = list(ids)
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(DocumentTag.document_id, Tag)
+        .join(Tag, Tag.id == DocumentTag.tag_id)
+        .where(ids_match(DocumentTag.document_id, ids))
+        .order_by(Tag.category, Tag.name, Tag.id)
+    )).all()
+    out: dict[UUID, list[dict]] = {}
+    for doc_id, tag in rows:
+        out.setdefault(doc_id, []).append(TagOut.model_validate(tag).model_dump())
+    return out
 
 
 # Reciprocal rank fusion constant: the usual 60 keeps one list's top hit from
