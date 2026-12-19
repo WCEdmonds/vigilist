@@ -1,11 +1,13 @@
-"""Read-only, counts only (public repository): which date fields the
-withheld/redacted members of a locked production set actually have, to decide
-what the privilege log's Date column should fall back to.
+"""Read-only, counts only (public repository): where the dates of a locked
+production set's withheld members could come from, compared with the rest of
+the set. Prints field NAMES and counts, never values.
 
 Usage: python privlog_dates_diag.py <production_set_id>
 """
 
 import asyncio
+import os
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -17,46 +19,57 @@ from sqlalchemy import select  # noqa: E402
 from app.database import async_session  # noqa: E402
 from app.models import Document, ProductionSet, ProductionSetItem  # noqa: E402
 
+HEADER_DATE = re.compile(r"^\s*(date|sent)\s*:\s*\S", re.I | re.M)
+
+
+def fmt(c):
+    items = c.most_common(25) if isinstance(c, Counter) else c.items()
+    return ", ".join(f"{k}={v}" for k, v in items) or "(none)"
+
+
+def ext(p):
+    return os.path.splitext(p or "")[1].lower() or "(none)"
+
+
+def summary(label, docs):
+    print(f"== {label}: {len(docs)}")
+    print(f"  file_type: {fmt(Counter(d.file_type for d in docs))}")
+    print(f"  native ext: {fmt(Counter(ext(d.native_path) for d in docs))}")
+    print(f"  source ext: {fmt(Counter(ext(d.source_path or d.file_name) for d in docs))}")
+    print(f"  source_type: {fmt(Counter(d.source_type for d in docs))}")
+    print(f"  any of sent/received/created/modified: "
+          f"{sum(1 for d in docs if d.date_sent or d.date_received or d.date_created or d.date_modified)}")
+    emails = [d for d in docs if d.file_type == 'email']
+    if emails:
+        print(f"  emails: {len(emails)}; with from: {sum(1 for d in emails if d.email_from)}; "
+              f"with subject: {sum(1 for d in emails if d.email_subject)}; "
+              f"with html body: {sum(1 for d in emails if d.email_body_html)}; "
+              f"text has a Date:/Sent: line: {sum(1 for d in emails if HEADER_DATE.search(d.text_content or ''))}")
+    print(f"  text has a Date:/Sent: line (all types): "
+          f"{sum(1 for d in docs if HEADER_DATE.search(d.text_content or ''))}")
+    keys = Counter(k for d in docs for k, v in (d.metadata_ or {}).items() if v not in (None, "", [], {}))
+    print(f"  metadata keys (non-empty) by count: {fmt(keys)}")
+
 
 async def main(set_id: int) -> None:
+    from sqlalchemy.orm import undefer
     async with async_session() as db:
-        ps = await db.get(ProductionSet, set_id)
         rows = (await db.execute(
             select(ProductionSetItem.disposition, Document)
             .join(Document, Document.id == ProductionSetItem.document_id)
-            .where(ProductionSetItem.production_set_id == set_id,
-                   ProductionSetItem.disposition.in_(("withhold", "redact_in_part")))
+            .where(ProductionSetItem.production_set_id == set_id)
+            .options(undefer(Document.email_body_html))
         )).all()
-        fams = {d.family_id for _, d in rows if d.family_id}
-        fam_email_dates = {}
-        if fams:
-            for fam, sent, recv in (await db.execute(
-                select(Document.family_id, Document.date_sent, Document.date_received)
-                .where(Document.production_id == ps.production_id,
-                       Document.family_id.in_(list(fams)), Document.file_type == "email")
-            )).all():
-                if sent or recv:
-                    fam_email_dates[fam] = True
-    print(f"log rows (withheld + redacted): {len(rows)}; by disposition: "
-          f"{dict(Counter(disp for disp, _ in rows))}")
-    print(f"by file_type: {dict(Counter(d.file_type for _, d in rows))}")
-    shown = [d for _, d in rows if d.date_sent or d.date_received]
-    print(f"date shown today (sent or received): {len(shown)}")
-    missing = [d for _, d in rows if not (d.date_sent or d.date_received)]
-    print(f"blank today: {len(missing)}; by file_type: {dict(Counter(d.file_type for d in missing))}")
-    print(f"  of those with date_created: {sum(1 for d in missing if d.date_created)}")
-    print(f"  with date_modified: {sum(1 for d in missing if d.date_modified)}")
-    print(f"  in a family whose email has a date: "
-          f"{sum(1 for d in missing if d.family_id in fam_email_dates)}")
-    print(f"  with date_created or a dated family email: "
-          f"{sum(1 for d in missing if d.date_created or d.family_id in fam_email_dates)}")
-    print(f"  with any of created / modified / family email date: "
-          f"{sum(1 for d in missing if d.date_created or d.date_modified or d.family_id in fam_email_dates)}")
-    keys = Counter(k for d in missing for k, v in (d.metadata_ or {}).items()
-                   if "date" in k.lower() and v)
-    print(f"  metadata keys with 'date' in the name (non-empty), by count: {dict(keys.most_common(15))}")
-    emails_blank = sum(1 for d in missing if d.file_type == "email")
-    print(f"  emails among the blank: {emails_blank}")
+        ps = await db.get(ProductionSet, set_id)
+        matter_emails = (await db.execute(
+            select(Document.date_sent.is_not(None)).where(
+                Document.production_id == ps.production_id, Document.file_type == "email")
+        )).scalars().all()
+    withheld = [d for disp, d in rows if disp == "withhold"]
+    produced = [d for disp, d in rows if disp != "withhold"]
+    print(f"matter emails: {len(matter_emails)}; with date_sent: {sum(matter_emails)}")
+    summary("withheld", withheld)
+    summary("produced", produced)
 
 
 if __name__ == "__main__":
