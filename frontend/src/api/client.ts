@@ -6,6 +6,7 @@ import type {
   PipelineInfo, PipelineStatus, ProductionAccessEntry, ProductionInfo, QCContext, QCStats, ReviewBatch, ReviewCategory, ReviewProject, ReviewProjectEstimate, ReviewProjectStatus, ReviewQueue, ReviewScopeInput, SavedSearch,
   SearchResponse, SearchResult, Tag, TimelinePage, TimelineReviewStatus,
   SearchExtras, BulkTagByQueryBody, BulkTagDryRun, BulkTagApplied,
+  BulkUntagByQueryBody, BulkUntagDryRun, BulkUntagApplied,
   PrivilegeDisposition, PrivilegeLogRow, FolderInfo, FolderAddResult, BulkTagQuery,
   Redaction, RedactionBox, RedactionQc, ImagingStatus, PreparePagesResult,
 } from '../types';
@@ -344,6 +345,12 @@ export const bulkTagDryRun = (body: Omit<BulkTagByQueryBody, 'dry_run'>) =>
 
 export const bulkTagApply = (body: Omit<BulkTagByQueryBody, 'dry_run'>) =>
   request<BulkTagApplied>('/api/documents/bulk-tag-by-query', json({ ...body, dry_run: false }));
+
+export const bulkUntagDryRun = (body: Omit<BulkUntagByQueryBody, 'dry_run'>) =>
+  request<BulkUntagDryRun>('/api/documents/bulk-untag-by-query', json({ ...body, dry_run: true }));
+
+export const bulkUntagApply = (body: Omit<BulkUntagByQueryBody, 'dry_run'>) =>
+  request<BulkUntagApplied>('/api/documents/bulk-untag-by-query', json({ ...body, dry_run: false }));
 
 // ── Notes ──
 

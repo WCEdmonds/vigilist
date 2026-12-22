@@ -134,6 +134,7 @@ export default function AuditLog({ productionId, onClose }: Props) {
             <option value="tag_applied">Tag Applied</option>
             <option value="tag_removed">Tag Removed</option>
             <option value="bulk_tag_applied">Bulk Tag</option>
+            <option value="bulk_untag_by_query">Bulk Untag</option>
             <option value="note_created">Note Created</option>
             <option value="note_updated">Note Updated</option>
             <option value="note_deleted">Note Deleted</option>

@@ -924,6 +924,32 @@ export interface BulkTagApplied {
   skipped_existing_overrides: number;
 }
 
+/** POST /api/documents/bulk-untag-by-query: one tag off many documents. */
+export interface BulkUntagByQueryBody {
+  doc_ids?: string[];
+  query?: BulkTagQuery;
+  tag_id: number;
+  include_attachments: boolean;
+  dry_run: boolean;
+}
+
+export interface BulkUntagDryRun {
+  matched: number;
+  attachments_added: number;
+  total: number;
+  /** Documents that carry the tag now: the ones it comes off. */
+  tagged: number;
+  /** Of those, family members that were not selected or matched. */
+  tagged_family: number;
+  /** Of those, how many keep a privilege log entry written on them. */
+  privilege_entries_kept: number;
+}
+
+export interface BulkUntagApplied {
+  total: number;
+  removed: number;
+}
+
 export type PrivilegeDisposition = 'withhold' | 'redact_in_part' | 'produce';
 
 /** One privilege log entry (GET /api/productions/{id}/privilege-log). */

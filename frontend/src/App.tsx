@@ -30,6 +30,7 @@ import ProductionPicker from './components/ProductionPicker';
 import OnboardingGuide from './components/OnboardingGuide';
 import ContextRail from './components/ContextRail';
 import BulkTagDialog, { type BulkTarget } from './components/BulkTagDialog';
+import BulkUntagDialog from './components/BulkUntagDialog';
 import FolderDialog from './components/FolderDialog';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { getInitialUrlState, useSyncUrl } from './hooks/useUrlState';
@@ -91,6 +92,7 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
   // own rather than acting on a set the reviewer no longer sees.
   const [allMatchingScope, setAllMatchingScope] = useState<string | null>(null);
   const [showBulkDialog, setShowBulkDialog] = useState(false);
+  const [showBulkUntagDialog, setShowBulkUntagDialog] = useState(false);
   const [allTags, setAllTags] = useState<Tag[]>([]);
   const [showBulkTagPicker, setShowBulkTagPicker] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
@@ -1607,6 +1609,14 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
             {allMatching ? `Tag all ${selectedCount.toLocaleString()}…` : 'Tag with options…'}
           </button>
           <button
+            className="btn btn-sm btn-secondary"
+            onClick={() => { setShowBulkTagPicker(false); setShowBulkUntagDialog(true); }}
+            disabled={allMatching && !allEntityOk}
+            title={allMatching && !allEntityOk ? ENTITY_UPDATING : undefined}
+          >
+            {allMatching ? `Untag all ${selectedCount.toLocaleString()}…` : 'Remove tag…'}
+          </button>
+          <button
             className="btn btn-sm btn-ghost"
             onClick={() => { setSelectedIds(new Set()); setAllMatchingScope(null); setShowBulkTagPicker(false); setNewTagName(''); }}
           >
@@ -1637,6 +1647,21 @@ function Home({ production, productions, onSelectProduction, onSwitchProduction,
           onClose={() => setShowBulkDialog(false)}
           onApplied={(message) => {
             setShowBulkDialog(false);
+            setSelectedIds(new Set());
+            setAllMatchingScope(null);
+            showToast(message, 'success');
+            if (hasSearched) handleSearch(searchQuery, lastMetadata, lastSearchMode, lastExtras);
+            else loadDocuments(docPage);
+          }}
+        />
+      )}
+      {showBulkUntagDialog && (
+        <BulkUntagDialog
+          target={bulkTarget}
+          tags={allTags}
+          onClose={() => setShowBulkUntagDialog(false)}
+          onApplied={(message) => {
+            setShowBulkUntagDialog(false);
             setSelectedIds(new Set());
             setAllMatchingScope(null);
             showToast(message, 'success');

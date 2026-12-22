@@ -154,11 +154,28 @@ class BulkTagByQueryRequest(BaseModel):
 
     @model_validator(mode="after")
     def _exactly_one_target(self):
-        if (self.doc_ids is None) == (self.query is None):
-            raise ValueError("Provide exactly one of doc_ids or query")
-        if self.doc_ids is not None and not self.doc_ids:
-            raise ValueError("doc_ids must not be empty")
-        return self
+        return _exactly_one_bulk_target(self)
+
+
+def _exactly_one_bulk_target(body):
+    if (body.doc_ids is None) == (body.query is None):
+        raise ValueError("Provide exactly one of doc_ids or query")
+    if body.doc_ids is not None and not body.doc_ids:
+        raise ValueError("doc_ids must not be empty")
+    return body
+
+
+class BulkUntagByQueryRequest(BaseModel):
+    """Take one tag off a selection, or off every document matching a search."""
+    doc_ids: list[UUID] | None = None
+    query: BulkTagQuery | None = None
+    tag_id: int
+    include_attachments: bool = True
+    dry_run: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_target(self):
+        return _exactly_one_bulk_target(self)
 
 
 # ── Notes ──
