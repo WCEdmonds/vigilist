@@ -1,4 +1,5 @@
 from fastapi.encoders import jsonable_encoder
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AuditLog, User
@@ -46,3 +47,29 @@ async def resolve_audit_actor(db: AsyncSession, production) -> User | None:
     if production.owner_id is None:
         return None
     return await db.get(User, production.owner_id)
+
+
+async def log_actions(
+    db: AsyncSession,
+    user: User,
+    action: str,
+    resource_type: str,
+    entries,
+) -> None:
+    """Append many audit entries in one INSERT: a bulk action can touch tens
+    of thousands of documents, and one ORM object each is slow. entries are
+    (resource_id, production_id, details). Like log_action, never commits."""
+    rows = [
+        {
+            "user_id": user.id,
+            "user_email": user.email,
+            "action": action,
+            "resource_type": resource_type,
+            "resource_id": str(resource_id) if resource_id is not None else None,
+            "production_id": production_id,
+            "details": jsonable_encoder(details or {}),
+        }
+        for resource_id, production_id, details in entries
+    ]
+    if rows:
+        await db.execute(insert(AuditLog), rows)
