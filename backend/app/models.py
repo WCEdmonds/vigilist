@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from pgvector.sqlalchemy import Vector
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
@@ -603,6 +604,10 @@ class ProductionSet(Base):
     omit_inline_attachments = Column(Boolean, nullable=False, default=False,
                                      server_default="false")
     omitted_items = Column(JSONB(none_as_null=True), nullable=True)
+    # sha256 of images a reviewer chose to leave out too, whatever their size
+    # (a group logo, a person's photo): see production_validation.inline_omissions.
+    omit_inline_images = Column(JSONB, nullable=False, default=list,
+                                server_default=text("'[]'::jsonb"))
 
     items = relationship("ProductionSetItem", back_populates="production_set", cascade="all, delete-orphan")
 

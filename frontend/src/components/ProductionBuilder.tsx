@@ -3,12 +3,14 @@ import {
   addProductionSetDocuments, createProductionSet, deleteProductionSet, getProducedPdfLink,
   getProductionPackageLink, getProductionSet, getProductionSetManifest, getProductionSetMembers,
   createTag, getProductionSetValidation, lockProductionSet, packageProductionSet, preparePagesBulk,
-  REPREPARE_BATCH, renderProductionSet, reprepareEmailPages, startDownload, unlockProductionSet,
+  REPREPARE_BATCH, renderProductionSet, reprepareEmailPages, chooseInlineImages, startDownload,
+  unlockProductionSet,
   type ManifestReport, type ProductionSetInfo, type ProductionSetMember,
   type ValidationConflict, type ValidationReport,
 } from '../api/client';
 import type { DocNavContext, Tag } from '../types';
 import EmailPageCheck from './EmailPageCheck';
+import InlineImagePicker from './InlineImagePicker';
 import PrivilegeLog from './PrivilegeLog';
 
 interface Props {
@@ -43,7 +45,7 @@ const CONFLICT_LABELS: Record<string, string> = {
 
 // Validation lists that inform rather than conflict: shown as their own
 // callouts, never counted toward the conflicts that block the lock.
-const INFORMATIONAL = new Set(['auto_native', 'inline_omitted']);
+const INFORMATIONAL = new Set(['auto_native', 'inline_omitted', 'inline_kept']);
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
@@ -285,7 +287,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
     setValidation({ qc_pending: [], privilege_produce: [], no_images: [], received_document: [],
                     needs_pages: [], redactions_overridden: [], attachment_names_redacted: [],
                     inline_withheld: [], inline_designation: [], auto_native: [],
-                    inline_omitted: [], inline_outdated: [], total: 0 });
+                    inline_omitted: [], inline_outdated: [], inline_kept: [], total: 0 });
   });
 
   const handleAdd = (body: { document_ids?: string[]; tag_id?: number }) => run(async () => {
@@ -307,6 +309,19 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
   // Informational too: attachments drawn inside their email, left out at
   // lock. Only said when the set has the option on.
   const inlineOmitted = set?.omit_inline_attachments ? validation?.inline_omitted ?? [] : [];
+  // Bigger images drawn in their email: the reviewer may choose to leave
+  // any of them out too (a group logo, a person's photo).
+  const inlineKept = set?.status === 'draft' && set.omit_inline_attachments ? validation?.inline_kept ?? [] : [];
+
+  const handleChooseInlineImage = (sha256: string, chosen: boolean) => run(async () => {
+    if (!set) return;
+    // Sent as a change: another reviewer's picks since this page loaded stay.
+    await chooseInlineImages(set.id, [sha256], chosen);
+    // Wait for both, so the ticks never show the list from before.
+    const [s, v] = await Promise.all([getProductionSet(set.id), getProductionSetValidation(set.id)]);
+    setSet(s);
+    setValidation(v);
+  });
 
   // "Prepare pages" state comes from the server per document, not from a
   // flag set on click: a failed email stays in needs_pages, so spinning until
@@ -687,7 +702,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                     Leave out small inline images already shown inside their email
                   </label>
                   <p className="sf-note" id="pb-inline-hint">
-                    Inline images are drawn in the email’s pages. With this on, the small ones ingest never OCR’d (under 20 KB or under 150 px on a side), with one frame and drawn at full resolution, are not also produced as pages of their own: logos and icons, and any screenshot that small. Larger images, multi-page images and anything with OCR text are produced as well. Applied at lock; unlocking puts them back.
+                    Inline images are drawn in the email’s pages. With this on, the small ones ingest never OCR’d (under 20 KB or under 150 px on a side), with one frame and drawn at full resolution, are not also produced as pages of their own: logos and icons, and any screenshot that small. Larger images, multi-page images and anything with OCR text are produced as well; once documents are added, you can pick bigger ones to leave out too (a group logo, a person’s photo). Applied at lock; unlocking puts them back.
                   </p>
                 </fieldset>
 
@@ -729,7 +744,10 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   <OutputFacts set={set} />
                   <div>
                     <dt>Inline images</dt>
-                    <dd>{set.omit_inline_attachments ? 'Small inline images left out at lock' : 'Attachments produced as well'}</dd>
+                    <dd>{set.omit_inline_attachments
+                      ? `Small inline images left out at lock${(set.omit_inline_images?.length ?? 0) > 0
+                        ? `, and ${plural(set.omit_inline_images!.length, 'chosen image')}` : ''}`
+                      : 'Attachments produced as well'}</dd>
                   </div>
                 </dl>
               </section>
@@ -772,7 +790,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   <div className="pb-review-row">
                     {reviewButton}
                     <span className="sf-note">
-                      In the order lock will number them{leftOut.size > 0 && `, without the ${plural(leftOut.size, 'small inline image')} left out at lock`}.
+                      In the order lock will number them{leftOut.size > 0 && `, without the ${plural(leftOut.size, 'inline image')} left out at lock`}.
                       {members.length > 100 && ` First 100 of ${members.length} listed below.`}
                     </span>
                   </div>
@@ -820,6 +838,7 @@ export default function ProductionBuilder({ productionId, setId, tags, selectedI
                   summary={`${plural(autoNative.length, 'document')} will be produced natively: no page images`} />
                 <InfoCallout kind="inline_omitted" items={inlineOmitted} onOpenDoc={onOpenDoc}
                   summary={`${plural(inlineOmitted.length, 'attachment')} shown inside their email will be left out at lock`} />
+                <InlineImagePicker items={inlineKept} busy={busy} onToggle={handleChooseInlineImage} onOpenDoc={onOpenDoc} />
                 {conflictTotal === 0 ? (
                   <div className="pb-callout pb-callout-ok">No conflicts. Ready to lock.</div>
                 ) : (

@@ -52,7 +52,8 @@ def test_clean_set_no_conflicts():
                    "no_images": [], "received_document": [], "needs_pages": [],
                    "redactions_overridden": [], "attachment_names_redacted": [],
                    "auto_native": [], "inline_withheld": [], "inline_designation": [],
-                   "inline_omitted": [], "inline_outdated": [], "total": 0}
+                   "inline_omitted": [], "inline_outdated": [], "inline_kept": [],
+                   "total": 0}
 
 
 def test_redactions_without_approval_conflict():
@@ -370,7 +371,8 @@ def _family(**email_kw):
 def test_inline_omissions_leaves_out_a_plain_logo_drawn_in_its_produced_email():
     p, a, members = _family()
     assert pv.inline_omissions(members, omit=True) == [
-        {"document_id": str(a), "control_number": LOGO, "parent_control_number": EMAIL}]
+        {"document_id": str(a), "control_number": LOGO, "parent_control_number": EMAIL,
+         "chosen": False}]
 
 
 def test_inline_omissions_keeps_the_logo_of_an_email_redacted_in_part():
@@ -806,7 +808,8 @@ def _legacy_set(body, privileged_logo=True, logo_tags=(), parent=None, email_tag
                 logo_member=False, laid_out=True, email_override=None, omit=False,
                 family=EMAIL, siblings=(), more_privileged=(), logo_type="png",
                 logo_name="logo.png", logo_substance=None, logo_override=None,
-                email_redactions=0, email_native=False, native_types=(), notes=0):
+                email_redactions=0, email_native=False, native_types=(), notes=0,
+                chosen=()):
     p, a = uuid4(), uuid4()
     doc_rows = [(p, EMAIL, email_override, ["p1.png"], None, None)]
     info = [(p, "email", "productions/1/natives/x.msg" if email_native else None, "done",
@@ -834,8 +837,9 @@ def _legacy_set(body, privileged_logo=True, logo_tags=(), parent=None, email_tag
         ("documents.email_body_html", FakeResult(rows=[(p, body)])),
     ]
     ids = [p, a] if logo_member else [p]
-    return p, a, db, asyncio.run(pv.compute_conflicts(
-        db, OmitPS(omit, native_file_types=native_types), ids))
+    ps = OmitPS(omit, native_file_types=native_types)
+    ps.omit_inline_images = list(chosen)
+    return p, a, db, asyncio.run(pv.compute_conflicts(db, ps, ids))
 
 
 def test_a_legacy_layout_drawing_a_privileged_image_conflicts():

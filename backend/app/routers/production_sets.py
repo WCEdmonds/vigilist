@@ -33,6 +33,7 @@ from app.schemas import (
     ProductionSetLockRequest,
     ProductionSetMemberOut,
     ProductionSetOut,
+    ProductionSetInlineImages,
     ProductionSetRemoveDocuments,
     ProductionSetReprepareRequest,
 )
@@ -92,6 +93,7 @@ def _set_out(ps: ProductionSet) -> ProductionSetOut:
     out = ProductionSetOut.model_validate(ps)
     out.omit_inline_attachments = bool(getattr(ps, "omit_inline_attachments", False))
     out.omitted_count = len(getattr(ps, "omitted_items", None) or [])
+    out.omit_inline_images = list(getattr(ps, "omit_inline_images", None) or [])
     return out
 
 
@@ -410,6 +412,44 @@ async def remove_documents(
     await db.commit()
     # count of requested ids (fake sessions have no rowcount)
     return {"removed": len(body.document_ids)}
+
+
+MAX_CHOSEN_IMAGES = 5000
+
+
+@router.post("/production-sets/{set_id}/omit-inline-images")
+async def set_omit_inline_images(
+    set_id: int,
+    body: ProductionSetInlineImages,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Choose images (by sha256) to leave out at lock whatever their size, or
+    unchoose them: a group logo, a person's photo. An attachment with one of
+    them is left out where its produced email draws it, under the same rules
+    as the small ones (validation lists the candidates as inline_kept).
+    Draft sets that leave inline images out only. Holds the set's row, as
+    lock does: a pick made while lock runs waits, then finds it locked."""
+    ps = await _load_set(db, user, set_id, require_manager=True, for_update=True)
+    if ps.status != "draft":
+        raise HTTPException(status_code=409, detail="Production set is locked")
+    if not getattr(ps, "omit_inline_attachments", False):
+        raise HTTPException(status_code=422,
+                            detail="This set doesn't leave inline images out")
+    before = set(getattr(ps, "omit_inline_images", None) or [])
+    picks = set(body.sha256s)
+    after = before | picks if body.chosen else before - picks
+    if len(after) > MAX_CHOSEN_IMAGES:
+        raise HTTPException(status_code=422,
+                            detail=f"A set can leave out at most {MAX_CHOSEN_IMAGES} chosen images")
+    if after != before:
+        ps.omit_inline_images = sorted(after)
+        await log_action(db, user, "production_set_inline_images_chosen", "production_set",
+                         str(set_id), production_id=ps.production_id,
+                         details={"added": sorted(after - before),
+                                  "removed": sorted(before - after)})
+        await db.commit()
+    return {"omit_inline_images": sorted(after)}
 
 
 @router.get("/production-sets/{set_id}/validation")
