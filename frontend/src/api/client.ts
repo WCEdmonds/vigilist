@@ -960,6 +960,24 @@ export interface ProductionSetInfo {
   omit_inline_attachments: boolean;
   /** How many attachments lock left out under that option (0 for a draft). */
   omitted_count: number;
+  /** sha256 of images chosen to be left out too, whatever their size. */
+  omit_inline_images?: string[];
+}
+
+/** An image drawn inside produced emails that lock keeps as pages of its
+ *  own (bigger than a logo, shown smaller, or with OCR text): one entry per
+ *  image, with how many attachments carry it. Chosen ones are left out. */
+export interface InlineKeptImage {
+  sha256: string;
+  file_name: string | null;
+  copies: number;
+  /** An attachment with this image, to show and open. */
+  document_id: string;
+  control_number: string | null;
+  /** An email that draws it, to see how it shows there. */
+  email_id: string;
+  email_control_number: string | null;
+  chosen: boolean;
 }
 
 export interface ProductionSetMember {
@@ -1014,6 +1032,9 @@ export interface ValidationReport {
    *  small ones out: until re-prepared, their small images go out as pages
    *  of their own. */
   inline_outdated?: ValidationConflict[];
+  /** Not conflicts: bigger images drawn inside their email, kept as pages of
+   *  their own unless chosen (omit_inline_images). */
+  inline_kept?: InlineKeptImage[];
   total: number;
 }
 
@@ -1094,6 +1115,15 @@ export const addProductionSetDocuments = (setId: number, body: {
   exclude_duplicates?: boolean; exclude_received?: boolean;
 }) => request<{ added: number; skipped_existing: number; skipped_duplicates: number; families_added: number; skipped_received: number }>(
   `/api/production-sets/${setId}/documents`, json(body));
+
+/** Choose (or unchoose) images, by sha256, that a draft set leaves out
+ *  whatever their size. A change, not the whole list. */
+export const chooseInlineImages = (setId: number, sha256s: string[], chosen: boolean) =>
+  request<{ omit_inline_images: string[] }>(`/api/production-sets/${setId}/omit-inline-images`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sha256s, chosen }),
+  });
 
 export const removeProductionSetDocuments = (setId: number, documentIds: string[]) =>
   request<{ removed: number }>(`/api/production-sets/${setId}/documents`, {

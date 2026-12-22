@@ -1077,6 +1077,14 @@ class ProductionSetOut(BaseModel):
     volume_max_mb: int | None = None
     omit_inline_attachments: bool = False
     omitted_count: int = 0
+    # sha256 of images chosen to be left out too, whatever their size.
+    omit_inline_images: list[str] = []
+
+    @field_validator("omit_inline_images", mode="before")
+    @classmethod
+    def _none_is_empty(cls, v):
+        # A set not yet flushed has no column default applied.
+        return v or []
 
     model_config = {"from_attributes": True}
 
@@ -1103,6 +1111,26 @@ class ProductionSetAddDocuments(BaseModel):
 
 class ProductionSetRemoveDocuments(BaseModel):
     document_ids: list[UUID]
+
+
+class ProductionSetInlineImages(BaseModel):
+    """Images (sha256) to add to (chosen) or take off (not chosen) the ones a
+    set leaves out wherever their email draws them, whatever their size. A
+    change, not the whole list, so two reviewers' picks don't undo each
+    other."""
+    sha256s: list[str] = Field(min_length=1, max_length=2000)
+    chosen: bool
+
+    @field_validator("sha256s")
+    @classmethod
+    def _hex_digests(cls, v):
+        out = []
+        for s in v:
+            s = (s or "").strip().lower()
+            if len(s) != 64 or any(c not in "0123456789abcdef" for c in s):
+                raise ValueError("each entry must be a sha256 hex digest")
+            out.append(s)
+        return sorted(set(out))
 
 
 class ProductionSetLockOut(BaseModel):

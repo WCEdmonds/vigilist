@@ -40,7 +40,7 @@ NON_OVERRIDABLE = frozenset({"needs_pages", "no_images"})
 # Informational lines, not conflicts: they don't count toward total.
 # inline_omitted: attachments lock will leave out (their images are drawn
 # inside their produced email's pages).
-INFORMATIONAL = frozenset({"auto_native", "inline_omitted"})
+INFORMATIONAL = frozenset({"auto_native", "inline_omitted", "inline_kept"})
 
 
 def chosen_native(file_type: str | None, native_path: str | None,
@@ -128,6 +128,11 @@ class InlineMember:
     # set's default is no legend of the image's own, and an email whose own
     # legend replaces the default isn't lowering it.
     own_designation: str | None = None
+    sha256: str | None = None   # its file's, lowercase (drawn attachments only)
+    file_name: str | None = None
+    # Its pages record what they draw (inline_drawn set by a layout that
+    # checks each image lands on the page), not a legacy layout's guess.
+    recorded: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,12 +189,13 @@ def _draws_in_produced_pages(p: InlineMember) -> bool:
         and _produced_as_images(p)
 
 
-def _could_be_left_out(a: InlineMember | None, p: InlineMember) -> bool:
+def _could_be_left_out(a: InlineMember | None, p: InlineMember, chosen: bool = False) -> bool:
     """inline_omissions' rules for the attachment itself (whether a drawing
-    replaces it is known only once its email is laid out again)."""
+    replaces it is known only once its email is laid out again). chosen: its
+    image is one a reviewer picked, which waives OCR text."""
     return (a is not None and not a.inline_drawn and a.disposition == "produce"
             and not a.sensitive and a.native != "chosen"
-            and (a.pages or 0) <= 1 and not a.has_text
+            and (a.pages or 0) <= 1 and (chosen or not a.has_text)
             and legend_covers(p.designation, a.own_designation))
 
 
@@ -234,12 +240,25 @@ async def _outdated(db, pending: dict, members: dict, out: dict) -> None:
             "document_id": str(did), "control_number": members[str(did)].control_number,
             "annotations": notes.get(did, 0),
             "detail": "laid out before inline images were drawn: re-prepare it so lock can "
-                      "leave out the small images it shows (up to "
+                      "leave out the small or chosen images it shows (up to "
                       f"{_count(n, 'attachment')} of its own); until then they go out as "
                       "pages of their own"})
 
 
-def inline_omissions(members: dict, omit: bool) -> list[dict]:
+def _left_out_if_chosen(a: InlineMember | None, p: InlineMember, drawing: set) -> bool:
+    """inline_omissions' rules for an attachment a reviewer chose (by its
+    image) drawn in P: all but size and OCR text, which the choice waives.
+    Its own pages must be prepared: until then its page count is ingest's
+    placeholder of 1, and a multi-page TIFF or an animation, drawn in the
+    email as its first frame only, would lose the rest."""
+    return (a is not None and a.sha256 is not None and str(a.id) not in drawing
+            and a.disposition == "produce" and not a.sensitive and a.native != "chosen"
+            and a.has_images and (a.pages or 0) <= 1
+            and p.recorded and _draws_in_produced_pages(p) and p.disposition == "produce"
+            and legend_covers(p.designation, a.own_designation))
+
+
+def inline_omissions(members: dict, omit: bool, chosen=frozenset()) -> list[dict]:
     """The members lock leaves out of a set that omits inline attachments.
     Shared by validation (its inline_omitted preview) and lock (which takes
     that list), so the two can't disagree.
@@ -258,32 +277,93 @@ def inline_omissions(members: dict, omit: bool) -> list[dict]:
       shown nowhere), and P's legend carries A's own designation tags (A's
       content must not go out under a lesser legend, or none; the set's
       default legend is no tag of A's own).
-    Returns {document_id, control_number, parent_control_number} by control
-    number.
+    chosen: sha256 of images a reviewer picked to leave out too (the set's
+    omit_inline_images): an attachment with one of them, drawn by P's
+    recorded layout, is left out whatever its size or OCR text, under every
+    other rule above.
+    Returns {document_id, control_number, parent_control_number, chosen}
+    by control number (chosen: left out only because its image was picked).
     """
     if not omit:
         return []
+    chosen = frozenset(chosen or ())
+    drawing = {str(p.id) for p in members.values() if p.inline_drawn}
     parents: dict[str, list[InlineMember]] = {}
+    picked: set = set()
     for p in members.values():
         if _draws_in_produced_pages(p) and p.disposition == "produce":
-            for aid in p.inline_replaced:
-                if aid in p.inline_drawn:
+            for aid in p.inline_drawn:
+                a = members.get(aid)
+                if chosen and a is not None and a.sha256 in chosen \
+                        and _left_out_if_chosen(a, p, drawing):
+                    picked.add(aid)
                     parents.setdefault(aid, []).append(p)
-    drawing = {str(p.id) for p in members.values() if p.inline_drawn}
+                elif aid in p.inline_replaced:
+                    parents.setdefault(aid, []).append(p)
     out = []
     for aid, drawn_in in parents.items():
         a = members.get(aid)
         if (a is None or aid in drawing or a.disposition != "produce"
                 or a.sensitive or a.native == "chosen"
-                or (a.pages or 0) > 1 or a.has_text):
+                or (a.pages or 0) > 1 or (a.has_text and aid not in picked)):
             continue
         covering = [p for p in drawn_in if legend_covers(p.designation, a.own_designation)]
         if not covering:
             continue
         parent = min(covering, key=lambda p: p.control_number or "")
         out.append({"document_id": aid, "control_number": a.control_number,
-                    "parent_control_number": parent.control_number})
+                    "parent_control_number": parent.control_number,
+                    # Left out only because its image was picked (a small
+                    # one its drawing stands in for goes anyway).
+                    "chosen": aid in picked and (a.has_text or not any(
+                        aid in q.inline_replaced for q in covering))})
     out.sort(key=lambda e: e["control_number"] or "")
+    return out
+
+
+def inline_kept(members: dict, omit: bool, chosen, left_out: set) -> list[dict]:
+    """The images a reviewer may choose to leave out too, one entry per image
+    (sha256): attachments their produced email draws that lock keeps as
+    pages of their own (bigger than a logo, drawn smaller than their pixels,
+    or with OCR text), and that choosing the image would leave out. Chosen
+    images stay listed, so they can be unchosen. Most copies first: a logo
+    or a person's photo recurs across emails."""
+    if not omit:
+        return []
+    chosen = frozenset(chosen or ())
+    drawing = {str(p.id) for p in members.values() if p.inline_drawn}
+    groups: dict[str, dict] = {}
+    for p in members.values():
+        for aid in p.inline_drawn:
+            a = members.get(aid)
+            if a is None or (aid in left_out and a.sha256 not in chosen):
+                continue
+            if not _left_out_if_chosen(a, p, drawing):
+                continue
+            g = groups.setdefault(a.sha256, {"ids": set(), "names": [], "example": (a, p)})
+            if aid not in g["ids"]:
+                g["ids"].add(aid)
+                g["names"].append(a.file_name or "")
+            if ((a.control_number or ""), (p.control_number or "")) < (
+                    (g["example"][0].control_number or ""), (g["example"][1].control_number or "")):
+                g["example"] = (a, p)
+    out = []
+    for sha, g in groups.items():
+        names = [n for n in g["names"] if n]
+        ex, email = g["example"]
+        out.append({
+            "sha256": sha,
+            "file_name": max(sorted(set(names)), key=names.count) if names else None,
+            "copies": len(g["ids"]),
+            "document_id": str(ex.id),
+            "control_number": ex.control_number,
+            # An email that draws it: how it looks there (shrunk, or cut at
+            # the page's edge) is the reviewer's to judge.
+            "email_id": str(email.id),
+            "email_control_number": email.control_number,
+            "chosen": sha in chosen,
+        })
+    out.sort(key=lambda e: (-e["copies"], e["control_number"] or ""))
     return out
 
 
@@ -383,7 +463,7 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
                  "received_document": [], "needs_pages": [], "redactions_overridden": [],
                  "attachment_names_redacted": [], "auto_native": [],
                  "inline_withheld": [], "inline_designation": [], "inline_omitted": [],
-                 "inline_outdated": [],
+                 "inline_outdated": [], "inline_kept": [],
                  "total": 0}
     if not doc_ids:
         return out
@@ -504,15 +584,26 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
         return own_legend(did) or set_legend
 
     # Attachments a drawing replaces: whether they have more than one page or
-    # text of their own (then they are never left out).
+    # text of their own (then they are never left out). In a set that leaves
+    # inline images out, every attachment a recorded layout draws: a
+    # reviewer may choose its image to leave out too (inline_kept).
+    drawn_keys = ({aid for _f, drawn, _r in inline.values() for aid in drawn} & member_keys
+                  if omit else set())
     replaced_ids: list = []
     for key in sorted(({aid for _f, _d, replaced in inline.values() for aid in replaced}
-                       | {aid for own in legacy_own_images.values() for aid, *_r in own})
+                       | {aid for own in legacy_own_images.values() for aid, *_r in own}
+                       | drawn_keys)
                       & member_keys):
         try:
             replaced_ids.append(UUID(key))
         except ValueError:
             continue
+    images: dict = {}   # drawn attachment id -> (sha256 lowercase, file name)
+    if drawn_keys:
+        images = {did: ((sha or "").lower() or None, name) for did, sha, name in (await db.execute(
+            select(Document.id, Document.file_hash_sha256, Document.file_name)
+            .where(ids_match(Document.id, sorted(UUID(k) for k in drawn_keys)))
+        )).all()}
     substance: dict = {}
     if replaced_ids:
         substance = {did: (pages, bool(text_len)) for did, pages, text_len in (await db.execute(
@@ -611,7 +702,9 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
             has_images=bool(image_paths), imaged_from=imaged_from, inline_drawn=drawn,
             sensitive=inline_sensitivity(did in privileged, count, override),
             inline_replaced=replaced, designation=legend(did), pages=pages,
-            has_text=has_text, own_designation=own_legend(did))
+            has_text=has_text, own_designation=own_legend(did),
+            sha256=images.get(did, (None, None))[0], file_name=images.get(did, (None, None))[1],
+            recorded=did in inline)
         if mode == "auto":
             out["auto_native"].append({
                 "document_id": str(did), "control_number": control,
@@ -680,13 +773,16 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
     # email produced plain as images (lock's rule for leaving anything out)
     # and able to be laid out again (no redactions: its pages are frozen),
     # with an attachment lock could then leave out that its body may draw.
+    chosen = frozenset(str(s).lower() for s in (getattr(ps, "omit_inline_images", None) or []))
+    legacy_sha = {aid: (sha or "").lower() for own in legacy_images.values() for aid, sha in own}
     pending: dict = {}
     for did, own in legacy_own_images.items():
         p = members.get(str(did))
         if p is None or not (p.has_images and _produced_as_images(p)) \
                 or p.disposition != "produce" or reds.get(did, (0, None))[0]:
             continue
-        could = [c for c in own if _could_be_left_out(members.get(c[0]), p)]
+        could = [c for c in own
+                 if _could_be_left_out(members.get(c[0]), p, legacy_sha.get(c[0]) in chosen)]
         if could:
             pending[did] = could
     if pending:
@@ -696,16 +792,19 @@ async def compute_conflicts(db: AsyncSession, ps: ProductionSet,
 
     # What lock will leave out is listed once, as itself: never as needing
     # pages or as any other conflict, so a logo can't block or clutter lock.
-    left_out = inline_omissions(members, bool(getattr(ps, "omit_inline_attachments", False)))
+    left_out = inline_omissions(members, omit, chosen)
     gone = {e["document_id"] for e in left_out}
     if gone:
         for key, entries in out.items():
             if isinstance(entries, list):
                 out[key] = [e for e in entries if e["document_id"] not in gone]
     out["inline_omitted"] = [
-        {**e, "detail": f"its image is drawn inside {e['parent_control_number']}; "
-                        "left out of the production at lock"}
+        {**e, "detail": (f"chosen image, drawn inside {e['parent_control_number']}; "
+                         if e["chosen"] else
+                         f"its image is drawn inside {e['parent_control_number']}; ")
+                        + "left out of the production at lock"}
         for e in left_out]
+    out["inline_kept"] = inline_kept(members, omit, chosen, gone)
     out["inline_withheld"] = inline_exposures(members, others, gone)
     out["inline_designation"] = inline_legends(members, others, gone)
 
