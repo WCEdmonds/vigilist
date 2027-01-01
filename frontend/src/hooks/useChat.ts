@@ -86,12 +86,20 @@ export function useChat(productionId?: number): ChatState {
     abortRef.current = controller;
     accRef.current = '';
     let errored = false;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
     streamChat(
       nextMessages,
       attachedDocs.map(d => d.id),
       {
-        onDelta: delta => { accRef.current += delta; setStreamingText(accRef.current); },
+        onDelta: delta => {
+          accRef.current += delta;
+          // Each update re-parses the whole answer, so batch them.
+          flushTimer ??= setTimeout(() => {
+            flushTimer = undefined;
+            if (abortRef.current === controller) setStreamingText(accRef.current);
+          }, 100);
+        },
         onError: message => { if (controller.signal.aborted) return; errored = true; setError(message); },
         onToolUse: evt => setActivity(prev => [...prev, { summary: evt.summary }]),
         onToolResult: evt => setActivity(prev => {
@@ -138,8 +146,9 @@ export function useChat(productionId?: number): ChatState {
     abortRef.current = null;
     // Keep whatever text streamed so far as the assistant turn, mirroring how
     // the retired AIAgent overlay handled a user-initiated stop.
-    if (accRef.current) {
-      setMessages(prev => [...prev, { role: 'assistant', content: accRef.current }]);
+    const partial = accRef.current; // the updater below runs after the reset
+    if (partial) {
+      setMessages(prev => [...prev, { role: 'assistant', content: partial }]);
     }
     accRef.current = '';
     setStreaming(false);

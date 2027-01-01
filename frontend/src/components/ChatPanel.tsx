@@ -46,10 +46,17 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
+  // Follow new text only while the reader is at the bottom.
+  const followRef = useRef(true);
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (el) followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  };
+
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [chat.messages, chat.streamingText, chat.error]);
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
+  }, [chat.messages, chat.streamingText, chat.activity, chat.error]);
 
   useEffect(() => {
     if (autoFocusToken > 0) inputRef.current?.focus();
@@ -60,6 +67,7 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
     if (!el) return;
     const value = el.value;
     if (!value.trim() || chat.streaming) return;
+    followRef.current = true;
     chat.send(value);
     el.value = '';
   };
@@ -130,7 +138,7 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
         </div>
       )}
 
-      <div className="chat-body" ref={scrollRef} onClick={handleBodyClick}>
+      <div className="chat-body" ref={scrollRef} onScroll={handleScroll} onClick={handleBodyClick}>
         {chat.messages.length === 0 && !chat.streaming && (
           <div className="chat-empty">
             <div><span className="brief-ai-mark">✦</span> {placeholder}</div>
@@ -164,9 +172,9 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
                 ))}
               </div>
             )}
-            <div className="ai-agent-msg-content">
-              {chat.streamingText && <ChatMarkdown text={chat.streamingText} />}
-            </div>
+            {chat.streamingText && <div className="ai-agent-msg-content">
+              <ChatMarkdown text={chat.streamingText} />
+            </div>}
             <WorkingStatus />
           </div>
         )}

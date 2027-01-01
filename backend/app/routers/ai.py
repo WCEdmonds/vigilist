@@ -3,6 +3,7 @@
 import json
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -274,7 +275,10 @@ async def chat(
                 yield frame
         finally:
             if conversation_id is not None:
-                await finish_turn(conversation_id, "".join(parts).strip())
+                # Shielded: a reader who leaves cancels this response, which
+                # would otherwise cancel the save too.
+                with anyio.CancelScope(shield=True):
+                    await finish_turn(conversation_id, "".join(parts).strip())
 
     return StreamingResponse(
         _with_history(),
