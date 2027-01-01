@@ -398,6 +398,8 @@ export const getConversation = (id: string) =>
 export const deleteConversation = (id: string) =>
   request<{ ok: boolean }>(`/api/conversations/${id}`, { method: 'DELETE' });
 
+const CHAT_CLOSED = 'The connection closed before the answer finished. Please ask again.';
+
 /**
  * Stream a chat response from the AI agent. Calls `onDelta` for each streamed
  * text chunk and `onError` with a message on failure. Resolves when the stream
@@ -459,6 +461,7 @@ export async function streamChat(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let settled = false; // the server said "done" or "error"
 
   try {
     for (;;) {
@@ -481,16 +484,20 @@ export async function streamChat(
           else if (evt.type === 'conversation' && typeof evt.id === 'string') handlers.onConversation?.(evt.id);
           else if (evt.type === 'tool_use') handlers.onToolUse?.({ name: evt.name, summary: evt.summary });
           else if (evt.type === 'tool_result') handlers.onToolResult?.({ name: evt.name, ok: !!evt.ok, summary: evt.summary });
-          else if (evt.type === 'error') handlers.onError(evt.message || 'The AI service failed to respond.');
+          else if (evt.type === 'done') settled = true;
+          else if (evt.type === 'error') {
+            settled = true;
+            handlers.onError(evt.message || 'The AI service failed to respond.');
+          }
         } catch {
           /* Ignore malformed frames */
         }
       }
     }
+    if (!settled) handlers.onError(CHAT_CLOSED);
   } catch (e: unknown) {
-    if (!(e instanceof Error && e.name === 'AbortError')) {
-      handlers.onError(e instanceof Error ? e.message : 'Stream interrupted');
-    }
+    // A drop after "done" or "error" changes nothing the reader was told.
+    if (!settled && !(e instanceof Error && e.name === 'AbortError')) handlers.onError(CHAT_CLOSED);
   }
 }
 

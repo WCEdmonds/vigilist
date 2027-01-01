@@ -31,7 +31,7 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [chat.messages, chat.streamingText]);
+  }, [chat.messages, chat.streamingText, chat.error]);
 
   useEffect(() => {
     if (autoFocusToken > 0) inputRef.current?.focus();
@@ -151,6 +151,13 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
                 <span className="ai-agent-typing"><span /><span /><span /></span>
               )}
             </div>
+          </div>
+        )}
+        {chat.error && !chat.streaming && (
+          <div role="alert" style={{ padding: 'var(--space-2)', fontSize: 'var(--text-sm)',
+                                     border: '1px solid var(--color-danger-600)', color: 'var(--color-danger-600)',
+                                     borderRadius: 'var(--radius-sm)' }}>
+            {chat.error}
           </div>
         )}
       </div>
