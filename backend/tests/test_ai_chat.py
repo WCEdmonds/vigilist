@@ -141,9 +141,92 @@ def test_max_rounds_terminates():
                                    max_rounds=2)
     )))
     assert events[-1]["type"] == "done"
-    # The tool-calling rounds pass tools=...; the final cap-overflow turn must omit it.
-    assert "tools" in client.messages.calls[0]
-    assert "tools" not in client.messages.calls[-1]
+    # At the cap the tools stay declared (the history uses them) but can't be
+    # called, and the model is told to answer.
+    last = client.messages.calls[-1]
+    assert "tool_choice" not in client.messages.calls[0]
+    assert last["tools"] and last["tool_choice"] == {"type": "none"}
+    content = last["messages"][-1]["content"]
+    assert [b["type"] for b in content] == ["tool_result", "text"]
+
+
+def _tool_turn(texts=()):
+    return _FakeStream(list(texts), _FinalMessage("tool_use", [
+        _Block("tool_use", id="t", name="search_documents", input={"query": "x"})]))
+
+
+def _end(text="", stop="end_turn"):
+    return _FakeStream([text] if text else [],
+                       _FinalMessage(stop, [_Block("text", text=text)] if text else []))
+
+
+class _Broken:
+    """A stream that dies after some text."""
+    def __init__(self, exc):
+        self._exc = exc
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    @property
+    def text_stream(self):
+        async def gen():
+            yield "partial "
+            raise self._exc
+        return gen()
+
+
+def _run(turns, monkeypatch=None, **kw):
+    if monkeypatch:
+        monkeypatch.setattr(ai_chat, "_RETRY_DELAY_S", 0)
+    client = _FakeClient(turns)
+
+    async def run_tool(name, tool_input):
+        return ToolRun(result="{}", result_summary="ok")
+
+    events = _events(asyncio.run(_collect(ai_chat.stream_chat_events(
+        client, "sys", [{"role": "user", "content": "x"}], _describe, run_tool,
+        tools=[{"name": "search_documents"}], **kw))))
+    return events, client
+
+
+def _text(events):
+    return "".join(e["text"] for e in events if e["type"] == "delta")
+
+
+def test_a_turn_with_no_text_after_searching_is_asked_for_the_answer():
+    events, client = _run([_tool_turn(["I'll search."]), _end(), _end("The answer.")])
+    assert _text(events) == "I'll search.\n\nThe answer."
+    assert events[-1]["type"] == "done"
+    assert client.messages.calls[-1]["tool_choice"] == {"type": "none"}
+
+
+def test_no_answer_at_all_is_an_error_not_done():
+    events, client = _run([_tool_turn(["I'll search."]), _end(), _end()])
+    assert events[-1]["type"] == "error" and "no answer" in events[-1]["message"]
+    assert len(client.messages.calls) == 3
+
+
+def test_a_dropped_stream_is_retried_without_repeating_text(monkeypatch):
+    events, _c = _run([_Broken(RuntimeError("overloaded")), _end("Whole.")], monkeypatch)
+    assert _text(events) == "Whole." and events[-1]["type"] == "done"
+
+
+def test_an_error_retrying_cannot_fix_is_reported_at_once(monkeypatch):
+    exc = RuntimeError("Your credit balance is too low")
+    exc.status_code = 400
+    events, client = _run([_Broken(exc)], monkeypatch)
+    assert [e["type"] for e in events] == ["error"]
+    assert "out of credit" in events[0]["message"] and len(client.messages.calls) == 1
+
+
+def test_a_cut_off_or_declined_answer_says_so():
+    for stop in ("refusal", "max_tokens"):
+        events, _c = _run([_end("Part", stop=stop)])
+        assert _text(events) == "Part" and events[-1]["type"] == "error"
 
 
 def test_chat_system_prompt_includes_entity_cite_scheme():

@@ -459,6 +459,7 @@ export async function streamChat(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let settled = false; // the server said "done" or "error"
 
   try {
     for (;;) {
@@ -481,12 +482,17 @@ export async function streamChat(
           else if (evt.type === 'conversation' && typeof evt.id === 'string') handlers.onConversation?.(evt.id);
           else if (evt.type === 'tool_use') handlers.onToolUse?.({ name: evt.name, summary: evt.summary });
           else if (evt.type === 'tool_result') handlers.onToolResult?.({ name: evt.name, ok: !!evt.ok, summary: evt.summary });
-          else if (evt.type === 'error') handlers.onError(evt.message || 'The AI service failed to respond.');
+          else if (evt.type === 'done') settled = true;
+          else if (evt.type === 'error') {
+            settled = true;
+            handlers.onError(evt.message || 'The AI service failed to respond.');
+          }
         } catch {
           /* Ignore malformed frames */
         }
       }
     }
+    if (!settled) handlers.onError('The connection closed before the answer finished. Please ask again.');
   } catch (e: unknown) {
     if (!(e instanceof Error && e.name === 'AbortError')) {
       handlers.onError(e instanceof Error ? e.message : 'Stream interrupted');

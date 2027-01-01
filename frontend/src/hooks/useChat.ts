@@ -14,6 +14,8 @@ export interface ChatState {
   streamingText: string;
   /** Tool calls made during the current/most recent turn ("Searching…"). */
   activity: ChatActivity[];
+  /** Why the last question has no (complete) answer; stays until the next one. */
+  error: string | null;
   attachedDocs: AttachedDoc[];
   attachDocs: (docs: AttachedDoc[]) => void;
   removeDoc: (id: string) => void;
@@ -44,6 +46,7 @@ export function useChat(productionId?: number): ChatState {
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [activity, setActivity] = useState<ChatActivity[]>([]);
+  const [error, setError] = useState<string | null>(null);
   const [attachedDocs, setAttachedDocs] = useState<AttachedDoc[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [loadingConversation, setLoadingConversation] = useState(false);
@@ -77,6 +80,7 @@ export function useChat(productionId?: number): ChatState {
     setStreaming(true);
     setStreamingText('');
     setActivity([]);
+    setError(null);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -88,7 +92,7 @@ export function useChat(productionId?: number): ChatState {
       attachedDocs.map(d => d.id),
       {
         onDelta: delta => { accRef.current += delta; setStreamingText(accRef.current); },
-        onError: message => { errored = true; showToast(message, 'error'); },
+        onError: message => { errored = true; setError(message); },
         onToolUse: evt => setActivity(prev => [...prev, { summary: evt.summary }]),
         onToolResult: evt => setActivity(prev => {
           // Mark the oldest still-pending activity row settled.
@@ -111,7 +115,7 @@ export function useChat(productionId?: number): ChatState {
       if (accRef.current) {
         setMessages([...nextMessages, { role: 'assistant', content: accRef.current }]);
       } else if (!errored) {
-        showToast('The AI agent returned an empty response.', 'error');
+        setError('The AI returned an empty response. Please ask again.');
       }
       accRef.current = '';
     }).catch(() => {
@@ -124,7 +128,7 @@ export function useChat(productionId?: number): ChatState {
       accRef.current = '';
       setStreaming(false);
       setStreamingText('');
-      showToast('Chat request failed — check your connection.', 'error');
+      setError('Chat request failed — check your connection.');
     });
   }, [messages, attachedDocs, streaming, productionId]);
 
@@ -154,6 +158,7 @@ export function useChat(productionId?: number): ChatState {
     setStreaming(false);
     setStreamingText('');
     setActivity([]);
+    setError(null);
     setAttachedDocs([]);
   }, []);
 
@@ -171,6 +176,7 @@ export function useChat(productionId?: number): ChatState {
       setStreaming(false);
       setStreamingText('');
       setActivity([]);
+      setError(null);
       // Attachments are recorded per turn for provenance, but re-attaching
       // them would silently re-ground the next question in documents the user
       // didn't pick this session. Start clean.
@@ -185,7 +191,7 @@ export function useChat(productionId?: number): ChatState {
   const transcriptText = useCallback(() => formatTranscript(messages), [messages]);
 
   return useMemo(
-    () => ({ messages, streaming, streamingText, activity, attachedDocs, attachDocs, removeDoc, send, stop, clear, transcriptText, conversationId, loadConversation, loadingConversation }),
-    [messages, streaming, streamingText, activity, attachedDocs, attachDocs, removeDoc, send, stop, clear, transcriptText, conversationId, loadConversation, loadingConversation],
+    () => ({ messages, streaming, streamingText, activity, error, attachedDocs, attachDocs, removeDoc, send, stop, clear, transcriptText, conversationId, loadConversation, loadingConversation }),
+    [messages, streaming, streamingText, activity, error, attachedDocs, attachDocs, removeDoc, send, stop, clear, transcriptText, conversationId, loadConversation, loadingConversation],
   );
 }
