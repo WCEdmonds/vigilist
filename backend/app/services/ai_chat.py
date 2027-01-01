@@ -15,8 +15,7 @@ logger = logging.getLogger(__name__)
 # Broad questions (a privilege sweep, a deposition outline) take many searches.
 MAX_TOOL_ROUNDS = 20
 
-# Tries per model call. A turn's text is held until the turn completes, so a
-# retry never repeats text the reader has already seen.
+# Tries per model call, while the turn has shown no text yet.
 _ATTEMPTS = 3
 _RETRY_DELAY_S = 2.0
 # Errors another try can't fix: bad request (incl. no credit), auth, size.
@@ -45,23 +44,32 @@ def _sse(obj: dict) -> str:
 
 
 async def _model_turn(client, **params):
-    """One complete model turn: (text deltas, final message). Retries failures
-    that can pass (overload, a dropped stream)."""
+    """One model turn: yields ("text", str) as the model writes, then
+    ("final", message). Failures that can pass (overload, a dropped stream) are
+    retried, but only while the turn has shown no text, so nothing repeats."""
     for attempt in range(1, _ATTEMPTS + 1):
-        deltas: list[str] = []
+        pending = ""  # leading whitespace, held until there is real text
+        shown = False
         try:
             async with client.messages.stream(**params) as stream:
                 async for text in stream.text_stream:
-                    deltas.append(text)
+                    pending += text
+                    if shown or pending.strip():
+                        shown = True
+                        yield "text", pending
+                        pending = ""
                 final = await stream.get_final_message()
             if final.stop_reason is None:  # closed early; the SDK doesn't raise
                 raise RuntimeError("AI stream ended before the turn finished")
-            return deltas, final
         except Exception as e:
-            if attempt == _ATTEMPTS or getattr(e, "status_code", None) in _NO_RETRY:
+            if (shown or attempt == _ATTEMPTS
+                    or getattr(e, "status_code", None) in _NO_RETRY):
                 raise
             logger.warning("AI chat stream failed, retrying", exc_info=True)
             await asyncio.sleep(_RETRY_DELAY_S * attempt)
+        else:
+            yield "final", final
+            return
 
 
 def _failure_message(e: Exception) -> str:
@@ -114,20 +122,21 @@ async def stream_chat_events(
                 content = [{"type": "text", "text": content}]
             params["messages"] = convo[:-1] + [
                 {**last, "content": [*content, {"type": "text", "text": _ANSWER_NOW}]}]
+        has_text = False
+        final = None
         try:
-            deltas, final = await _model_turn(client, **params)
+            async for kind, value in _model_turn(client, **params):
+                if kind == "final":
+                    final = value
+                    continue
+                if wrote and not has_text:  # a new paragraph after the last turn's note
+                    yield _sse({"type": "delta", "text": "\n\n"})
+                has_text = wrote = True
+                yield _sse({"type": "delta", "text": value})
         except Exception as e:
             logger.warning("AI chat stream failed", exc_info=True)
             yield _sse({"type": "error", "message": _failure_message(e)})
             return
-
-        has_text = bool("".join(deltas).strip())
-        if has_text:
-            if wrote:  # a new paragraph after the last turn's note
-                yield _sse({"type": "delta", "text": "\n\n"})
-            for d in deltas:
-                yield _sse({"type": "delta", "text": d})
-            wrote = True
 
         calls = [b for b in final.content if getattr(b, "type", None) == "tool_use"]
         if final.stop_reason == "tool_use" and calls and not answer_now:

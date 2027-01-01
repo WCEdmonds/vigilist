@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getByBates } from '../api/client';
 import type { ChatState } from '../hooks/useChat';
 import { showToast } from './Toast';
@@ -24,14 +24,39 @@ const SAMPLE_QUESTIONS = [
   'Which documents most need attorney attention, and why?',
 ];
 
+/** Shown until the reply ends: the AI can think for a minute or more without
+ *  writing, and a still panel reads as hung. */
+function WorkingStatus() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)',
+                  fontSize: 'var(--text-xs)', color: 'var(--color-ink-light)' }}>
+      <span className="ai-agent-typing"><span /><span /><span /></span>
+      Still working · {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+    </div>
+  );
+}
+
 export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDocument, onOpenEntity, productionId }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
+  // Follow new text only while the reader is at the bottom.
+  const followRef = useRef(true);
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (el) followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  };
+
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [chat.messages, chat.streamingText, chat.error]);
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
+  }, [chat.messages, chat.streamingText, chat.activity, chat.error]);
 
   useEffect(() => {
     if (autoFocusToken > 0) inputRef.current?.focus();
@@ -42,6 +67,7 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
     if (!el) return;
     const value = el.value;
     if (!value.trim() || chat.streaming) return;
+    followRef.current = true;
     chat.send(value);
     el.value = '';
   };
@@ -112,7 +138,7 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
         </div>
       )}
 
-      <div className="chat-body" ref={scrollRef} onClick={handleBodyClick}>
+      <div className="chat-body" ref={scrollRef} onScroll={handleScroll} onClick={handleBodyClick}>
         {chat.messages.length === 0 && !chat.streaming && (
           <div className="chat-empty">
             <div><span className="brief-ai-mark">✦</span> {placeholder}</div>
@@ -146,11 +172,10 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
                 ))}
               </div>
             )}
-            <div className="ai-agent-msg-content">
-              {chat.streamingText ? <ChatMarkdown text={chat.streamingText} /> : (
-                <span className="ai-agent-typing"><span /><span /><span /></span>
-              )}
-            </div>
+            {chat.streamingText && <div className="ai-agent-msg-content">
+              <ChatMarkdown text={chat.streamingText} />
+            </div>}
+            <WorkingStatus />
           </div>
         )}
         {chat.error && !chat.streaming && (
