@@ -162,8 +162,8 @@ def _end(text="", stop="end_turn"):
 
 class _Broken:
     """A stream that dies after some text."""
-    def __init__(self, exc):
-        self._exc = exc
+    def __init__(self, exc, text=""):
+        self._exc, self._text = exc, text
 
     async def __aenter__(self):
         return self
@@ -174,7 +174,8 @@ class _Broken:
     @property
     def text_stream(self):
         async def gen():
-            yield "partial "
+            if self._text:
+                yield self._text
             raise self._exc
         return gen()
 
@@ -210,9 +211,40 @@ def test_no_answer_at_all_is_an_error_not_done():
     assert len(client.messages.calls) == 3
 
 
-def test_a_dropped_stream_is_retried_without_repeating_text(monkeypatch):
-    events, _c = _run([_Broken(RuntimeError("overloaded")), _end("Whole.")], monkeypatch)
-    assert _text(events) == "Whole." and events[-1]["type"] == "done"
+def test_a_stream_dropped_before_any_text_is_retried(monkeypatch):
+    for text in ("", "\n"):
+        events, _c = _run([_Broken(RuntimeError("overloaded"), text), _end("Whole.")],
+                          monkeypatch)
+        assert _text(events) == "Whole." and events[-1]["type"] == "done"
+
+
+def test_a_stream_dropped_mid_answer_says_so_and_repeats_nothing(monkeypatch):
+    for turn in (_Broken(RuntimeError("overloaded"), "Part"), _end("Part", stop=None)):
+        events, client = _run([turn, _end("Whole.")], monkeypatch)
+        assert _text(events) == "Part" and events[-1]["type"] == "error"
+        assert len(client.messages.calls) == 1
+
+
+def test_text_is_sent_while_the_model_is_still_writing():
+    async def go():
+        gate = asyncio.Event()
+
+        class Slow(_FakeStream):
+            @property
+            def text_stream(self):
+                async def gen():
+                    yield "First"
+                    await gate.wait()
+                    yield " last"
+                return gen()
+        client = _FakeClient([Slow([], _FinalMessage("end_turn", []))])
+        frames = ai_chat.stream_chat_events(
+            client, "s", [{"role": "user", "content": "x"}], _describe, None, tools=[])
+        first = await asyncio.wait_for(anext(frames), 1)  # the turn is still open
+        gate.set()
+        return [first] + [f async for f in frames]
+    events = _events(asyncio.run(go()))
+    assert [e.get("text") for e in events] == ["First", " last", None]
 
 
 def test_an_error_retrying_cannot_fix_is_reported_at_once(monkeypatch):
@@ -224,7 +256,7 @@ def test_an_error_retrying_cannot_fix_is_reported_at_once(monkeypatch):
 
 
 def test_a_stream_that_closes_early_is_retried(monkeypatch):
-    events, _c = _run([_end("Let me sea", stop=None), _end("Whole.")], monkeypatch)
+    events, _c = _run([_end(stop=None), _end("Whole.")], monkeypatch)
     assert _text(events) == "Whole." and events[-1]["type"] == "done"
 
 

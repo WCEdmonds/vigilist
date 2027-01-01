@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getByBates } from '../api/client';
 import type { ChatState } from '../hooks/useChat';
 import { showToast } from './Toast';
@@ -23,6 +23,24 @@ const SAMPLE_QUESTIONS = [
   'Build a timeline of the key events with Bates citations.',
   'Which documents most need attorney attention, and why?',
 ];
+
+/** Shown until the reply ends: the AI can think for a minute or more without
+ *  writing, and a still panel reads as hung. */
+function WorkingStatus() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)',
+                  fontSize: 'var(--text-xs)', color: 'var(--color-ink-light)' }}>
+      <span className="ai-agent-typing"><span /><span /><span /></span>
+      Still working · {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+    </div>
+  );
+}
 
 export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDocument, onOpenEntity, productionId }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -147,10 +165,9 @@ export default function ChatPanel({ chat, placeholder, autoFocusToken, onOpenDoc
               </div>
             )}
             <div className="ai-agent-msg-content">
-              {chat.streamingText ? <ChatMarkdown text={chat.streamingText} /> : (
-                <span className="ai-agent-typing"><span /><span /><span /></span>
-              )}
+              {chat.streamingText && <ChatMarkdown text={chat.streamingText} />}
             </div>
+            <WorkingStatus />
           </div>
         )}
         {chat.error && !chat.streaming && (
