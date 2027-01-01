@@ -267,6 +267,10 @@ async def chat(
                         obj = {}
                     if obj.get("type") == "delta":
                         parts.append(obj.get("text", ""))
+                    elif obj.get("type") == "error":
+                        # Reopened from history, the thread still says why
+                        # there is no (complete) answer.
+                        parts.append(f"\n\n[No complete answer: {obj.get('message', '')}]")
                 yield frame
         finally:
             if conversation_id is not None:

@@ -398,6 +398,8 @@ export const getConversation = (id: string) =>
 export const deleteConversation = (id: string) =>
   request<{ ok: boolean }>(`/api/conversations/${id}`, { method: 'DELETE' });
 
+const CHAT_CLOSED = 'The connection closed before the answer finished. Please ask again.';
+
 /**
  * Stream a chat response from the AI agent. Calls `onDelta` for each streamed
  * text chunk and `onError` with a message on failure. Resolves when the stream
@@ -492,11 +494,10 @@ export async function streamChat(
         }
       }
     }
-    if (!settled) handlers.onError('The connection closed before the answer finished. Please ask again.');
+    if (!settled) handlers.onError(CHAT_CLOSED);
   } catch (e: unknown) {
-    if (!(e instanceof Error && e.name === 'AbortError')) {
-      handlers.onError(e instanceof Error ? e.message : 'Stream interrupted');
-    }
+    // A drop after "done" or "error" changes nothing the reader was told.
+    if (!settled && !(e instanceof Error && e.name === 'AbortError')) handlers.onError(CHAT_CLOSED);
   }
 }
 

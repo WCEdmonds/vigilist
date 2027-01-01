@@ -92,7 +92,7 @@ export function useChat(productionId?: number): ChatState {
       attachedDocs.map(d => d.id),
       {
         onDelta: delta => { accRef.current += delta; setStreamingText(accRef.current); },
-        onError: message => { errored = true; setError(message); },
+        onError: message => { if (controller.signal.aborted) return; errored = true; setError(message); },
         onToolUse: evt => setActivity(prev => [...prev, { summary: evt.summary }]),
         onToolResult: evt => setActivity(prev => {
           // Mark the oldest still-pending activity row settled.

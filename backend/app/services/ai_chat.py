@@ -20,7 +20,7 @@ MAX_TOOL_ROUNDS = 20
 _ATTEMPTS = 3
 _RETRY_DELAY_S = 2.0
 # Errors another try can't fix: bad request (incl. no credit), auth, size.
-_NO_RETRY = {400, 401, 403, 404, 413}
+_NO_RETRY = {400, 401, 402, 403, 404, 413}
 
 _ANSWER_NOW = (
     "Stop searching and answer my question now, from what you have already "
@@ -53,7 +53,10 @@ async def _model_turn(client, **params):
             async with client.messages.stream(**params) as stream:
                 async for text in stream.text_stream:
                     deltas.append(text)
-                return deltas, await stream.get_final_message()
+                final = await stream.get_final_message()
+            if final.stop_reason is None:  # closed early; the SDK doesn't raise
+                raise RuntimeError("AI stream ended before the turn finished")
+            return deltas, final
         except Exception as e:
             if attempt == _ATTEMPTS or getattr(e, "status_code", None) in _NO_RETRY:
                 raise
@@ -62,9 +65,12 @@ async def _model_turn(client, **params):
 
 
 def _failure_message(e: Exception) -> str:
-    if "credit balance" in str(e).lower():
-        return "The AI account is out of credit, so the question wasn't answered."
     status = getattr(e, "status_code", None)
+    text = str(e).lower()
+    if status == 402 or "credit balance" in text:
+        return "The AI account is out of credit, so the question wasn't answered."
+    if "usage limits" in text:
+        return "The AI account has reached its spending limit, so the question wasn't answered."
     if status == 429:
         return "The AI service is at its usage limit. Wait a minute and ask again."
     if status in (401, 403):

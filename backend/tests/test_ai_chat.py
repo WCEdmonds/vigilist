@@ -223,6 +223,21 @@ def test_an_error_retrying_cannot_fix_is_reported_at_once(monkeypatch):
     assert "out of credit" in events[0]["message"] and len(client.messages.calls) == 1
 
 
+def test_a_stream_that_closes_early_is_retried(monkeypatch):
+    events, _c = _run([_end("Let me sea", stop=None), _end("Whole.")], monkeypatch)
+    assert _text(events) == "Whole." and events[-1]["type"] == "done"
+
+
+def test_account_limits_are_named():
+    for status, msg, want in ((402, "billing_error", "out of credit"),
+                              (400, "You have reached your specified API usage limits",
+                               "spending limit")):
+        exc = RuntimeError(msg)
+        exc.status_code = status
+        events, client = _run([_Broken(exc)])
+        assert want in events[0]["message"] and len(client.messages.calls) == 1
+
+
 def test_a_cut_off_or_declined_answer_says_so():
     for stop in ("refusal", "max_tokens"):
         events, _c = _run([_end("Part", stop=stop)])
