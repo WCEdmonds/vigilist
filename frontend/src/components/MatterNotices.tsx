@@ -43,11 +43,16 @@ export default function MatterNotices({ productionId, onResumeIngest, onAnalysis
   }, [productionId]);
 
   useEffect(() => {
-    let cancelled = false;
-    const tick = () => { if (!cancelled) void loadAwaiting(); };
+    // A hidden tab stops polling (a forgotten one would keep the database
+    // awake around the clock) and checks at once when it is shown again.
+    const tick = () => { if (document.visibilityState !== 'hidden') void loadAwaiting(); };
     tick();
     const id = window.setInterval(tick, POLL_MS);
-    return () => { cancelled = true; window.clearInterval(id); };
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [loadAwaiting]);
 
   useEffect(() => {
